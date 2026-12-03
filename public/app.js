@@ -1,0 +1,2219 @@
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+
+  const DEFAULT_SETTINGS = {
+    defaultQuality: "360",
+    playerMode: "direct",
+    defaultSpeed: "1",
+    autoCaptions: false,
+    autoplayNext: true,
+    aiLang: "auto",
+    aiStyle: "concise"
+  };
+
+  function loadJSON(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(fallback)) return Array.isArray(parsed) ? parsed : fallback;
+      if (fallback && typeof fallback === "object") {
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
+      }
+      return parsed ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  // Preserve any history/chats created while guest scoped storage was active
+  (function restoreGuestStorageIfNeeded() {
+    const pairs = [
+      ["streamai::guest::history", "streamai_history"],
+      ["streamai::guest::saved", "streamai_saved"],
+      ["streamai::guest::playlists", "streamai_playlists"],
+      ["streamai::guest::chats", "streamai_chats_v2"],
+      ["streamai::guest::settings", "streamai_settings"]
+    ];
+    for (const [guestK, stdK] of pairs) {
+      try {
+        const gVal = localStorage.getItem(guestK);
+        if (gVal && !localStorage.getItem(stdK)) {
+          localStorage.setItem(stdK, gVal);
+        }
+      } catch {}
+    }
+  })();
+
+  const state = {
+    activeTab: "browse",
+    category: "trending",
+    query: "",
+    feedItems: [],
+    currentVideo: null,
+    playerMode: "direct",
+    currentQuality: "360",
+    isDualTrack: false,
+    captionsOn: false,
+    aiBusy: false,
+    generalAiBusy: false,
+    deferredInstall: null,
+
+    settings: { ...DEFAULT_SETTINGS, ...loadJSON("streamai_settings", {}) },
+    history: loadJSON("streamai_history", []),
+    saved: loadJSON("streamai_saved", []),
+    playlists: loadJSON("streamai_playlists", [
+      { id: "pl_favorites", name: "Favorites", videos: [], createdAt: Date.now() }
+    ]),
+    chats: loadJSON("streamai_chats_v2", {}),
+
+    activePlaylistId: null,
+    queue: [],
+    queueIndex: -1,
+    modalTargetVideo: null
+  };
+
+  // Views & Nav Elements
+  const browseView = $("browseView");
+  const libraryView = $("libraryView");
+  const historyView = $("historyView");
+  const guardView = $("guardView");
+  const settingsView = $("settingsView");
+  const watchView = $("watchView");
+  const appNav = $("appNav");
+  const backBtn = $("backBtn");
+  const brandBtn = $("brandBtn");
+  const settingsIconBtn = $("settingsIconBtn");
+
+  // Search & Header
+  const searchForm = $("searchForm");
+  const searchInput = $("searchInput");
+  const clearSearchBtn = $("clearSearchBtn");
+  const voiceBtn = $("voiceBtn");
+  const installBtn = $("installBtn");
+  const urlForm = $("urlForm");
+  const urlInput = $("urlInput");
+  const streamUrlBtn = $("streamUrlBtn");
+  const downloadUrlBtn = $("downloadUrlBtn");
+  const categoryChips = $("categoryChips");
+  const historySection = $("historySection");
+  const historyStrip = $("historyStrip");
+  const seeAllHistoryBtn = $("seeAllHistoryBtn");
+  const feedHeading = $("feedHeading");
+  const resultCount = $("resultCount");
+  const videoGrid = $("videoGrid");
+
+  // Library & Playlists
+  const savedCount = $("savedCount");
+  const playlistCount = $("playlistCount");
+  const savedTabPane = $("savedTabPane");
+  const playlistsTabPane = $("playlistsTabPane");
+  const savedGrid = $("savedGrid");
+  const playlistsContainer = $("playlistsContainer");
+  const createPlaylistTopBtn = $("createPlaylistTopBtn");
+  const playlistDetailPane = $("playlistDetailPane");
+  const backToPlaylistsBtn = $("backToPlaylistsBtn");
+  const activePlaylistName = $("activePlaylistName");
+  const playAllPlaylistBtn = $("playAllPlaylistBtn");
+  const deletePlaylistBtn = $("deletePlaylistBtn");
+  const playlistVideosGrid = $("playlistVideosGrid");
+
+  // History & Chat History
+  const watchHistCount = $("watchHistCount");
+  const chatHistCount = $("chatHistCount");
+  const watchHistPane = $("watchHistPane");
+  const chatHistPane = $("chatHistPane");
+  const watchHistGrid = $("watchHistGrid");
+  const clearWatchHistBtn = $("clearWatchHistBtn");
+  const chatHistList = $("chatHistList");
+  const clearChatHistBtn = $("clearChatHistBtn");
+  const openGeneralAiBtn = $("openGeneralAiBtn");
+  const generalAiBox = $("generalAiBox");
+  const closeGeneralAiBtn = $("closeGeneralAiBtn");
+  const generalAiMessages = $("generalAiMessages");
+  const generalAiForm = $("generalAiForm");
+  const generalAiInput = $("generalAiInput");
+  const generalAiSendBtn = $("generalAiSendBtn");
+
+  // Settings
+  const setDefaultQuality = $("setDefaultQuality");
+  const setPlayerModeSelect = $("setPlayerMode");
+  const setDefaultSpeed = $("setDefaultSpeed");
+  const setAutoCaptions = $("setAutoCaptions");
+  const setAutoplayNext = $("setAutoplayNext");
+  const setAiLang = $("setAiLang");
+  const setAiStyle = $("setAiStyle");
+  const exportDataBtn = $("exportDataBtn");
+  const setClearWatchBtn = $("setClearWatchBtn");
+  const setClearChatsBtn = $("setClearChatsBtn");
+  const setClearLibraryBtn = $("setClearLibraryBtn");
+
+  // Player
+  const playerFrame = $("playerFrame");
+  const videoEl = $("videoPlayer");
+  const audioEl = $("audioPlayer");
+  const captionTrack = $("captionTrack");
+  const embedEl = $("embedFallback");
+  const playerTapLayer = $("playerTapLayer");
+  const playerLoader = $("playerLoader");
+  const playerLoaderText = $("playerLoaderText");
+  const customControlsBar = $("customControlsBar");
+  const playPauseBtn = $("playPauseBtn");
+  const rewBtn = $("rewBtn");
+  const fwdBtn = $("fwdBtn");
+  const seekSlider = $("seekSlider");
+  const timeDisplay = $("timeDisplay");
+  const qualitySelect = $("qualitySelect");
+  const speedSelect = $("speedSelect");
+  const ccBtn = $("ccBtn");
+  const pipBtn = $("pipBtn");
+  const theaterBtn = $("theaterBtn");
+  const modeToggleBtn = $("modeToggleBtn");
+  const fsBtn = $("fsBtn");
+
+  // Watch Details & Queue
+  const watchTitle = $("watchTitle");
+  const streamModeBadge = $("streamModeBadge");
+  const watchChannel = $("watchChannel");
+  const watchStats = $("watchStats");
+  const watchDownloadBtn = $("watchDownloadBtn");
+  const saveVideoBtn = $("saveVideoBtn");
+  const addPlaylistBtn = $("addPlaylistBtn");
+  const toggleDescBtn = $("toggleDescBtn");
+  const descPanel = $("descPanel");
+  const chaptersList = $("chaptersList");
+  const watchDesc = $("watchDesc");
+  const playlistQueueBox = $("playlistQueueBox");
+  const queueHeading = $("queueHeading");
+  const exitQueueBtn = $("exitQueueBtn");
+  const queueList = $("queueList");
+  const relatedList = $("relatedList");
+
+  // Watch AI Panel
+  const aiContextStatus = $("aiContextStatus");
+  const aiTimePill = $("aiTimePill");
+  const clearAiBtn = $("clearAiBtn");
+  const aiQuickPrompts = $("aiQuickPrompts");
+  const aiMessages = $("aiMessages");
+  const aiForm = $("aiForm");
+  const aiInput = $("aiInput");
+  const aiSendBtn = $("aiSendBtn");
+
+  // Modal & Toast
+  const playlistModal = $("playlistModal");
+  const closePlaylistModalBtn = $("closePlaylistModalBtn");
+  const modalPlaylistList = $("modalPlaylistList");
+  const newPlaylistForm = $("newPlaylistForm");
+  const newPlaylistInput = $("newPlaylistInput");
+  const downloadModal = $("downloadModal");
+  const closeDownloadModalBtn = $("closeDownloadModalBtn");
+  const downloadModalTitle = $("downloadModalTitle");
+  const downloadOptionsList = $("downloadOptionsList");
+  // Guard Cam elements
+  const guardAuthCard = $("guardAuthCard");
+  const guardAuthForm = $("guardAuthForm");
+  const guardUsernameInput = $("guardUsernameInput");
+  const guardPasswordInput = $("guardPasswordInput");
+  const guardLoginBtn = $("guardLoginBtn");
+  const guardRegisterBtn = $("guardRegisterBtn");
+  const guardDashboard = $("guardDashboard");
+  const guardActiveUser = $("guardActiveUser");
+  const guardRefreshBtn = $("guardRefreshBtn");
+  const guardLogoutBtn = $("guardLogoutBtn");
+  const guardStatusBadge = $("guardStatusBadge");
+  const guardVideo = $("guardVideo");
+  const guardOverlayCanvas = $("guardOverlayCanvas");
+  const guardCaptureCanvas = $("guardCaptureCanvas");
+  const guardStatusText = $("guardStatusText");
+  const guardCameraSelect = $("guardCameraSelect");
+  const guardConfSelect = $("guardConfSelect");
+  const guardCooldownSelect = $("guardCooldownSelect");
+  const guardPinInput = $("guardPinInput");
+  const guardStartBtn = $("guardStartBtn");
+  const guardBlackModeBtn = $("guardBlackModeBtn");
+  const guardTestCaptureBtn = $("guardTestCaptureBtn");
+  const guardCapCount = $("guardCapCount");
+  const guardAutoRefreshToggle = $("guardAutoRefreshToggle");
+  const guardClearAllBtn = $("guardClearAllBtn");
+  const guardGalleryGrid = $("guardGalleryGrid");
+  const blackGuardOverlay = $("blackGuardOverlay");
+  const blackGuardHint = $("blackGuardHint");
+  const blackGuardPinBox = $("blackGuardPinBox");
+  const blackGuardPinVerifyInput = $("blackGuardPinVerifyInput");
+  const blackGuardPinSubmitBtn = $("blackGuardPinSubmitBtn");
+  const blackGuardPinCancelBtn = $("blackGuardPinCancelBtn");
+  const guardImageModal = $("guardImageModal");
+  const guardImgModalTitle = $("guardImgModalTitle");
+  const closeGuardImgModalBtn = $("closeGuardImgModalBtn");
+  const guardImgModalPreview = $("guardImgModalPreview");
+  const guardImgModalMeta = $("guardImgModalMeta");
+  const guardImgModalDownload = $("guardImgModalDownload");
+  const toastEl = $("toast");
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toastEl.classList.add("hidden"), 2500);
+  }
+
+  function persist(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {}
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatTime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
+  }
+
+  function formatAgo(ts) {
+    if (!ts) return "";
+    const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diff < 60) return "just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  }
+
+  function parseTimeToSec(ts) {
+    const parts = ts.split(":").map(Number);
+    if (parts.some(Number.isNaN)) return 0;
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return 0;
+  }
+
+  function renderSafeMarkdown(text) {
+    let safe = escapeHtml(text);
+    safe = safe.replace(/`([^`]+)`/g, "<code>$1</code>");
+    safe = safe.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    safe = safe.replace(/\[?(\b\d{1,2}:\d{2}(?::\d{2})?\b)\]?/g, (match, ts) => {
+      return `<button type="button" class="ts-link" data-seek="${ts}">${ts}</button>`;
+    });
+
+    const lines = safe.split(/\r?\n/);
+    let html = "";
+    let inList = false;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (/^[-*]\s+/.test(line)) {
+        if (!inList) {
+          html += "<ul>";
+          inList = true;
+        }
+        html += `<li>${line.replace(/^[-*]\s+/, "")}</li>`;
+      } else {
+        if (inList) {
+          html += "</ul>";
+          inList = false;
+        }
+        if (line) html += `<p>${line}</p>`;
+      }
+    }
+    if (inList) html += "</ul>";
+    return html || `<p>${safe}</p>`;
+  }
+
+  // Service Worker & PWA Install
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    state.deferredInstall = e;
+    installBtn.classList.remove("hidden");
+  });
+  installBtn.addEventListener("click", async () => {
+    if (!state.deferredInstall) return;
+    state.deferredInstall.prompt();
+    await state.deferredInstall.userChoice;
+    state.deferredInstall = null;
+    installBtn.classList.add("hidden");
+  });
+
+  // Voice Search
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SpeechRec) {
+    voiceBtn.classList.remove("hidden");
+    const rec = new SpeechRec();
+    rec.lang = "en-IN";
+    rec.interimResults = false;
+    voiceBtn.addEventListener("click", () => {
+      voiceBtn.classList.add("listening");
+      rec.start();
+    });
+    rec.onresult = (e) => {
+      const text = e.results?.[0]?.[0]?.transcript || "";
+      if (text) {
+        searchInput.value = text;
+        clearSearchBtn.classList.remove("hidden");
+        performSearch(text);
+      }
+    };
+    rec.onend = () => voiceBtn.classList.remove("listening");
+    rec.onerror = () => voiceBtn.classList.remove("listening");
+  }
+
+  // Tab Navigation
+  function switchTab(tabName, pushHash = true) {
+    state.activeTab = tabName;
+    browseView.classList.toggle("hidden", tabName !== "browse");
+    libraryView.classList.toggle("hidden", tabName !== "library");
+    historyView.classList.toggle("hidden", tabName !== "history");
+    guardView.classList.toggle("hidden", tabName !== "guard");
+    settingsView.classList.toggle("hidden", tabName !== "settings");
+    watchView.classList.toggle("hidden", tabName !== "watch");
+
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tabName);
+    });
+    backBtn.classList.toggle("hidden", tabName !== "watch");
+
+    if (tabName !== "watch") {
+      pauseMedia();
+      if (pushHash && location.hash) history.pushState(null, "", "/");
+    }
+    if (tabName === "library") renderLibraryView();
+    if (tabName === "history") renderHistoryView();
+    if (tabName === "guard") initGuardView();
+    if (tabName === "settings") syncSettingsUI();
+  }
+
+  appNav.addEventListener("click", (e) => {
+    const btn = e.target.closest(".nav-tab");
+    if (btn) switchTab(btn.dataset.tab);
+  });
+  backBtn.addEventListener("click", () => switchTab("browse"));
+  brandBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    switchTab("browse");
+  });
+  settingsIconBtn.addEventListener("click", () => switchTab("settings"));
+  seeAllHistoryBtn.addEventListener("click", () => switchTab("history"));
+
+  window.addEventListener("hashchange", () => {
+    const m = location.hash.match(/^#watch=([A-Za-z0-9_-]{6,20})$/);
+    if (m) {
+      const vid = m[1];
+      if (!state.currentVideo || state.currentVideo.id !== vid) {
+        openVideo({ id: vid, title: "Loading video...", channel: "", thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` }, false);
+      }
+    } else if (state.activeTab === "watch") {
+      switchTab("browse", false);
+    }
+  });
+
+  // Saved Videos & Playlists Helpers
+  function isVideoSaved(videoId) {
+    return state.saved.some((v) => v.id === videoId);
+  }
+
+  function toggleSaveVideo(video) {
+    if (!video || !video.id) return;
+    if (isVideoSaved(video.id)) {
+      state.saved = state.saved.filter((v) => v.id !== video.id);
+      showToast("Removed from Saved Videos");
+    } else {
+      state.saved.unshift({
+        id: video.id,
+        title: video.title,
+        channel: video.channel || "YouTube",
+        thumbnail: video.thumbnail || `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`,
+        duration: video.duration || video.duration_str || "",
+        views: video.views || "",
+        savedAt: Date.now()
+      });
+      showToast("Video saved!");
+    }
+    persist("streamai_saved", state.saved);
+    updateSaveButtonUI();
+    if (state.activeTab === "browse") renderVideoGrid(state.feedItems);
+    if (state.activeTab === "library") renderLibraryView();
+  }
+
+  function updateSaveButtonUI() {
+    if (!state.currentVideo) return;
+    const saved = isVideoSaved(state.currentVideo.id);
+    saveVideoBtn.textContent = saved ? "Saved ✓" : "Save Video";
+    saveVideoBtn.classList.toggle("saved", saved);
+  }
+
+  // Playlist Modal
+  function openPlaylistModal(video) {
+    state.modalTargetVideo = {
+      id: video.id,
+      title: video.title,
+      channel: video.channel || "YouTube",
+      thumbnail: video.thumbnail || `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`,
+      duration: video.duration || video.duration_str || "",
+      views: video.views || ""
+    };
+    renderPlaylistModalList();
+    playlistModal.classList.remove("hidden");
+  }
+
+  function renderPlaylistModalList() {
+    if (!state.modalTargetVideo) {
+      modalPlaylistList.classList.add("hidden");
+      modalPlaylistList.innerHTML = "";
+      return;
+    }
+    modalPlaylistList.classList.remove("hidden");
+    const vid = state.modalTargetVideo.id;
+    modalPlaylistList.innerHTML = state.playlists
+      .map((pl) => {
+        const checked = pl.videos.some((v) => v.id === vid);
+        return `
+          <div class="modal-pl-row">
+            <label>
+              <input type="checkbox" data-plid="${escapeHtml(pl.id)}" ${checked ? "checked" : ""} />
+              <span>${escapeHtml(pl.name)}</span>
+            </label>
+            <span class="muted-meta">${pl.videos.length}</span>
+          </div>`;
+      })
+      .join("");
+  }
+
+  modalPlaylistList.addEventListener("change", (e) => {
+    const cb = e.target.closest("input[type=checkbox]");
+    if (!cb || !state.modalTargetVideo) return;
+    const pl = state.playlists.find((p) => p.id === cb.dataset.plid);
+    if (!pl) return;
+    if (cb.checked) {
+      if (!pl.videos.some((v) => v.id === state.modalTargetVideo.id)) {
+        pl.videos.push(state.modalTargetVideo);
+        showToast(`Added to "${pl.name}"`);
+      }
+    } else {
+      pl.videos = pl.videos.filter((v) => v.id !== state.modalTargetVideo.id);
+      showToast(`Removed from "${pl.name}"`);
+    }
+    persist("streamai_playlists", state.playlists);
+    renderPlaylistModalList();
+    if (state.activeTab === "library") renderLibraryView();
+  });
+
+  newPlaylistForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = newPlaylistInput.value.trim();
+    if (!name) return;
+    const pl = {
+      id: "pl_" + Date.now(),
+      name,
+      videos: state.modalTargetVideo ? [state.modalTargetVideo] : [],
+      createdAt: Date.now()
+    };
+    state.playlists.push(pl);
+    persist("streamai_playlists", state.playlists);
+    newPlaylistInput.value = "";
+    renderPlaylistModalList();
+    showToast(`Playlist "${name}" created`);
+    if (state.activeTab === "library") renderLibraryView();
+  });
+
+  closePlaylistModalBtn.addEventListener("click", () => playlistModal.classList.add("hidden"));
+  playlistModal.addEventListener("click", (e) => {
+    if (e.target === playlistModal) playlistModal.classList.add("hidden");
+  });
+
+  // Card Rendering Helper
+  function buildVideoCardsHTML(items, opts = {}) {
+    if (!items || !items.length) {
+      return `<p class="muted-meta">${escapeHtml(opts.emptyMsg || "No videos found.")}</p>`;
+    }
+    return items
+      .map((v) => {
+        const saved = isVideoSaved(v.id);
+        const dur = v.duration || v.duration_str || "";
+        return `
+        <article class="video-card" data-id="${escapeHtml(v.id)}">
+          <div class="thumb-wrap">
+            <img src="${escapeHtml(v.thumbnail || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`)}" alt="${escapeHtml(v.title)}" loading="lazy" />
+            ${dur ? `<span class="duration-pill">${escapeHtml(dur)}</span>` : ""}
+          </div>
+          <div class="card-body">
+            <div class="card-title">${escapeHtml(v.title)}</div>
+            <div class="card-channel">${escapeHtml(v.channel)}</div>
+            <div class="card-meta">${escapeHtml([v.views, v.published, v.watchedAt ? formatAgo(v.watchedAt) : ""].filter(Boolean).join(" • "))}</div>
+            <div class="card-actions">
+              <button type="button" class="card-mini-btn js-save ${saved ? "saved" : ""}" data-id="${escapeHtml(v.id)}">${saved ? "Saved ✓" : "Save"}</button>
+              <button type="button" class="card-mini-btn js-pl" data-id="${escapeHtml(v.id)}">+ Playlist</button>
+              ${opts.removable ? `<button type="button" class="card-mini-btn danger-text js-remove" data-id="${escapeHtml(v.id)}">Remove</button>` : ""}
+            </div>
+          </div>
+        </article>`;
+      })
+      .join("");
+  }
+
+  function wireCardGridEvents(container, getItems, onRemove) {
+    container.addEventListener("click", (e) => {
+      const saveBtn = e.target.closest(".js-save");
+      if (saveBtn) {
+        e.stopPropagation();
+        const item = getItems().find((v) => v.id === saveBtn.dataset.id);
+        if (item) toggleSaveVideo(item);
+        return;
+      }
+      const plBtn = e.target.closest(".js-pl");
+      if (plBtn) {
+        e.stopPropagation();
+        const item = getItems().find((v) => v.id === plBtn.dataset.id);
+        if (item) openPlaylistModal(item);
+        return;
+      }
+      const remBtn = e.target.closest(".js-remove");
+      if (remBtn && onRemove) {
+        e.stopPropagation();
+        onRemove(remBtn.dataset.id);
+        return;
+      }
+      const card = e.target.closest(".video-card");
+      if (card) {
+        const item = getItems().find((v) => v.id === card.dataset.id);
+        if (item) openVideo(item);
+      }
+    });
+  }
+
+  wireCardGridEvents(videoGrid, () => state.feedItems);
+  wireCardGridEvents(savedGrid, () => state.saved, (id) => toggleSaveVideo({ id }));
+  wireCardGridEvents(watchHistGrid, () => state.history, (id) => {
+    state.history = state.history.filter((h) => h.id !== id);
+    persist("streamai_history", state.history);
+    renderHomeHistoryStrip();
+    renderHistoryView();
+  });
+  wireCardGridEvents(playlistVideosGrid, () => {
+    const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+    return pl ? pl.videos : [];
+  }, (id) => {
+    const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+    if (!pl) return;
+    pl.videos = pl.videos.filter((v) => v.id !== id);
+    persist("streamai_playlists", state.playlists);
+    renderPlaylistDetail(pl.id);
+  });
+
+  // Home History Strip
+  function saveWatchHistory(item, lastPos = 0) {
+    const existing = state.history.find((h) => h.id === item.id);
+    const clean = {
+      id: item.id,
+      title: item.title || existing?.title || "YouTube Video",
+      channel: item.channel || existing?.channel || "YouTube",
+      thumbnail: item.thumbnail || existing?.thumbnail || `https://i.ytimg.com/vi/${item.id}/hqdefault.jpg`,
+      duration: item.duration_str || item.duration || existing?.duration || "",
+      views: item.views || existing?.views || "",
+      watchedAt: Date.now(),
+      lastPos: Math.floor(lastPos || existing?.lastPos || 0)
+    };
+    state.history = [clean, ...state.history.filter((h) => h.id !== clean.id)].slice(0, 60);
+    persist("streamai_history", state.history);
+    renderHomeHistoryStrip();
+  }
+
+  function renderHomeHistoryStrip() {
+    if (!state.history.length) {
+      historySection.classList.add("hidden");
+      return;
+    }
+    historySection.classList.remove("hidden");
+    historyStrip.innerHTML = state.history
+      .slice(0, 12)
+      .map(
+        (h) => `
+      <div class="history-card" data-id="${escapeHtml(h.id)}">
+        <img src="${escapeHtml(h.thumbnail)}" alt="" loading="lazy" />
+        <div class="history-card-title">${escapeHtml(h.title)}</div>
+      </div>`
+      )
+      .join("");
+  }
+
+  historyStrip.addEventListener("click", (e) => {
+    const card = e.target.closest(".history-card");
+    if (!card) return;
+    const item = state.history.find((h) => h.id === card.dataset.id);
+    if (item) openVideo(item);
+  });
+
+  // Skeleton & Feed
+  function renderSkeletons(count = 8) {
+    videoGrid.innerHTML = Array.from({ length: count })
+      .map(
+        () => `
+      <div class="skeleton-card">
+        <div class="skeleton-thumb"></div>
+        <div class="skeleton-line"></div>
+        <div class="skeleton-line short"></div>
+      </div>`
+      )
+      .join("");
+  }
+
+  function renderVideoGrid(items) {
+    state.feedItems = items || [];
+    resultCount.textContent = items.length ? `${items.length} videos` : "";
+    videoGrid.innerHTML = buildVideoCardsHTML(items, { emptyMsg: "No videos found. Try another search." });
+  }
+
+  async function loadTrending(cat) {
+    state.category = cat;
+    feedHeading.textContent = cat.charAt(0).toUpperCase() + cat.slice(1) + " Videos";
+    resultCount.textContent = "";
+    renderSkeletons(8);
+    try {
+      const res = await fetch(`/api/trending?cat=${encodeURIComponent(cat)}`);
+      const data = await res.json();
+      renderVideoGrid(data.results || []);
+    } catch {
+      videoGrid.innerHTML = `<p class="muted-meta">Failed to load videos. Check connection.</p>`;
+    }
+  }
+
+  async function performSearch(query) {
+    const q = query.trim();
+    if (!q) return;
+    if (/^https?:\/\//i.test(q)) {
+      return openVideoByUrl(q, false);
+    }
+    state.query = q;
+    if (state.activeTab !== "browse") switchTab("browse");
+    document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+    feedHeading.textContent = `Results for "${q}"`;
+    resultCount.textContent = "";
+    renderSkeletons(8);
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      renderVideoGrid(data.results || []);
+    } catch {
+      videoGrid.innerHTML = `<p class="muted-meta">Search failed. Please retry.</p>`;
+    }
+  }
+
+  async function openVideoByUrl(rawUrl, openDownloadAfter = false) {
+    const clean = (rawUrl || "").trim();
+    if (!/^https?:\/\//i.test(clean)) {
+      showToast("Valid http:// ya https:// video URL daalein");
+      return;
+    }
+    streamUrlBtn.disabled = true;
+    downloadUrlBtn.disabled = true;
+    streamUrlBtn.textContent = "Loading...";
+    try {
+      const res = await fetch(`/api/open-url?url=${encodeURIComponent(clean)}`);
+      const details = await res.json();
+      if (!res.ok || details.error) {
+        throw new Error(details.error || "Video URL load nahi ho paya");
+      }
+      await openVideo(details, true, { prefetchedDetails: details });
+      if (openDownloadAfter) {
+        openDownloadModal(details);
+      }
+    } catch (err) {
+      showToast(err.message || "URL extract failed");
+    } finally {
+      streamUrlBtn.disabled = false;
+      downloadUrlBtn.disabled = false;
+      streamUrlBtn.textContent = "Stream";
+    }
+  }
+
+  urlForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    openVideoByUrl(urlInput.value, false);
+  });
+  downloadUrlBtn.addEventListener("click", () => {
+    openVideoByUrl(urlInput.value, true);
+  });
+
+  searchForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    performSearch(searchInput.value);
+  });
+  searchInput.addEventListener("input", () => clearSearchBtn.classList.toggle("hidden", !searchInput.value));
+  clearSearchBtn.addEventListener("click", () => {
+    searchInput.value = "";
+    clearSearchBtn.classList.add("hidden");
+    searchInput.focus();
+  });
+  categoryChips.addEventListener("click", (e) => {
+    const chip = e.target.closest(".chip");
+    if (!chip) return;
+    document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+    chip.classList.add("active");
+    loadTrending(chip.dataset.cat);
+  });
+
+  // Library (Saved & Playlists) View
+  document.querySelectorAll("[data-libtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-libtab]").forEach((b) => b.classList.toggle("active", b === btn));
+      const isSaved = btn.dataset.libtab === "saved";
+      savedTabPane.classList.toggle("hidden", !isSaved);
+      playlistsTabPane.classList.toggle("hidden", isSaved);
+      if (!isSaved) {
+        state.activePlaylistId = null;
+        playlistDetailPane.classList.add("hidden");
+        playlistsContainer.classList.remove("hidden");
+      }
+    });
+  });
+
+  function renderLibraryView() {
+    savedCount.textContent = state.saved.length;
+    playlistCount.textContent = state.playlists.length;
+    savedGrid.innerHTML = buildVideoCardsHTML(state.saved, {
+      emptyMsg: "Koi saved video nahi hai. Kisi bhi video par 'Save' dabayein!",
+      removable: true
+    });
+
+    playlistsContainer.innerHTML = state.playlists
+      .map((pl) => {
+        const cover = pl.videos[0]?.thumbnail;
+        return `
+        <div class="playlist-card" data-plid="${escapeHtml(pl.id)}">
+          <div class="playlist-cover">
+            ${cover ? `<img src="${escapeHtml(cover)}" alt="" loading="lazy" />` : `<span>Empty Playlist</span>`}
+            <span class="playlist-count-badge">${pl.videos.length} videos</span>
+          </div>
+          <div class="playlist-meta">
+            <h3>${escapeHtml(pl.name)}</h3>
+            <p class="muted-meta">Tap to open</p>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  playlistsContainer.addEventListener("click", (e) => {
+    const card = e.target.closest(".playlist-card");
+    if (card) renderPlaylistDetail(card.dataset.plid);
+  });
+
+  function renderPlaylistDetail(plId) {
+    const pl = state.playlists.find((p) => p.id === plId);
+    if (!pl) return;
+    state.activePlaylistId = plId;
+    playlistsContainer.classList.add("hidden");
+    playlistDetailPane.classList.remove("hidden");
+    activePlaylistName.textContent = `${pl.name} (${pl.videos.length})`;
+    deletePlaylistBtn.classList.toggle("hidden", pl.id === "pl_favorites");
+    playlistVideosGrid.innerHTML = buildVideoCardsHTML(pl.videos, {
+      emptyMsg: "Is playlist me abhi koi video nahi hai.",
+      removable: true
+    });
+  }
+
+  backToPlaylistsBtn.addEventListener("click", () => {
+    state.activePlaylistId = null;
+    playlistDetailPane.classList.add("hidden");
+    playlistsContainer.classList.remove("hidden");
+    renderLibraryView();
+  });
+
+  createPlaylistTopBtn.addEventListener("click", () => {
+    state.modalTargetVideo = null;
+    renderPlaylistModalList();
+    playlistModal.classList.remove("hidden");
+    newPlaylistInput.focus();
+  });
+
+  playAllPlaylistBtn.addEventListener("click", () => {
+    const pl = state.playlists.find((p) => p.id === state.activePlaylistId);
+    if (!pl || !pl.videos.length) {
+      showToast("Playlist khali hai!");
+      return;
+    }
+    state.queue = [...pl.videos];
+    state.queueIndex = 0;
+    queueHeading.textContent = `Playlist: ${pl.name}`;
+    openVideo(state.queue[0], true, { fromQueue: true });
+  });
+
+  deletePlaylistBtn.addEventListener("click", () => {
+    if (!state.activePlaylistId || state.activePlaylistId === "pl_favorites") return;
+    state.playlists = state.playlists.filter((p) => p.id !== state.activePlaylistId);
+    persist("streamai_playlists", state.playlists);
+    backToPlaylistsBtn.click();
+    showToast("Playlist deleted");
+  });
+
+  // Watch & AI Chat History View
+  document.querySelectorAll("[data-histtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-histtab]").forEach((b) => b.classList.toggle("active", b === btn));
+      const isWatch = btn.dataset.histtab === "watch";
+      watchHistPane.classList.toggle("hidden", !isWatch);
+      chatHistPane.classList.toggle("hidden", isWatch);
+    });
+  });
+
+  function renderHistoryView() {
+    watchHistCount.textContent = state.history.length;
+    const chatEntries = Object.values(state.chats).filter((c) => c.messages && c.messages.length > 1);
+    chatHistCount.textContent = chatEntries.length;
+
+    watchHistGrid.innerHTML = buildVideoCardsHTML(state.history, {
+      emptyMsg: "Abhi tak koi watch history nahi hai.",
+      removable: true
+    });
+
+    chatEntries.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    if (!chatEntries.length) {
+      chatHistList.innerHTML = `<p class="muted-meta">Abhi tak koi AI chat history save nahi hui hai. Kisi video ke neeche AI se poochein ya General AI Chat kholein!</p>`;
+    } else {
+      chatHistList.innerHTML = chatEntries
+        .map((c) => {
+          const last = c.messages[c.messages.length - 1];
+          const isGeneral = c.videoId === "__general__";
+          return `
+          <div class="chat-hist-card" data-vid="${escapeHtml(c.videoId)}">
+            <div class="chat-hist-left">
+              ${isGeneral ? `<div class="ai-sparkle" style="width:64px;height:44px;">&#10024;</div>` : `<img class="chat-hist-thumb" src="${escapeHtml(c.thumbnail || `https://i.ytimg.com/vi/${c.videoId}/hqdefault.jpg`)}" alt="" />`}
+              <div class="chat-hist-info">
+                <div class="chat-hist-title">${escapeHtml(c.title || "General AI Chat")}</div>
+                <div class="chat-hist-preview">${escapeHtml((last?.content || "").slice(0, 120))}</div>
+                <div class="chat-hist-meta">${c.messages.length} messages • ${formatAgo(c.updatedAt)}</div>
+              </div>
+            </div>
+            <button type="button" class="text-btn danger-text js-del-chat" data-vid="${escapeHtml(c.videoId)}">Delete</button>
+          </div>`;
+        })
+        .join("");
+    }
+  }
+
+  chatHistList.addEventListener("click", (e) => {
+    const delBtn = e.target.closest(".js-del-chat");
+    if (delBtn) {
+      e.stopPropagation();
+      delete state.chats[delBtn.dataset.vid];
+      persist("streamai_chats_v2", state.chats);
+      renderHistoryView();
+      return;
+    }
+    const card = e.target.closest(".chat-hist-card");
+    if (!card) return;
+    const vid = card.dataset.vid;
+    if (vid === "__general__") {
+      openGeneralAiDrawer();
+      return;
+    }
+    const chat = state.chats[vid];
+    openVideo({
+      id: vid,
+      title: chat?.title || "Saved Video Chat",
+      channel: chat?.channel || "",
+      thumbnail: chat?.thumbnail || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`
+    });
+  });
+
+  clearWatchHistBtn.addEventListener("click", () => {
+    state.history = [];
+    persist("streamai_history", state.history);
+    renderHomeHistoryStrip();
+    renderHistoryView();
+    showToast("Watch history cleared");
+  });
+
+  clearChatHistBtn.addEventListener("click", () => {
+    state.chats = {};
+    persist("streamai_chats_v2", state.chats);
+    renderHistoryView();
+    showToast("AI chat history cleared");
+  });
+
+  // General AI Drawer in Chat History
+  function openGeneralAiDrawer() {
+    generalAiBox.classList.remove("hidden");
+    if (!state.chats["__general__"]) {
+      state.chats["__general__"] = {
+        videoId: "__general__",
+        title: "General AI Assistant",
+        channel: "StreamAI",
+        thumbnail: "",
+        updatedAt: Date.now(),
+        messages: [
+          {
+            role: "assistant",
+            content: "Namaste! Main **StreamAI General Assistant** hoon. Coding, study, GK, Hindi/Hinglish — kuch bhi poochiye!"
+          }
+        ]
+      };
+    }
+    renderAiBoxMessages(generalAiMessages, "__general__");
+  }
+  openGeneralAiBtn.addEventListener("click", openGeneralAiDrawer);
+  closeGeneralAiBtn.addEventListener("click", () => generalAiBox.classList.add("hidden"));
+
+  generalAiForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = generalAiInput.value.trim();
+    if (!q || state.generalAiBusy) return;
+    generalAiInput.value = "";
+    openGeneralAiDrawer();
+    await sendAiRequest("__general__", q, 0, null, generalAiMessages, generalAiSendBtn, "general");
+  });
+
+  // Settings View
+  function syncSettingsUI() {
+    setDefaultQuality.value = state.settings.defaultQuality;
+    setPlayerModeSelect.value = state.settings.playerMode;
+    setDefaultSpeed.value = state.settings.defaultSpeed;
+    setAutoCaptions.checked = !!state.settings.autoCaptions;
+    setAutoplayNext.checked = !!state.settings.autoplayNext;
+    setAiLang.value = state.settings.aiLang;
+    setAiStyle.value = state.settings.aiStyle;
+  }
+
+  function saveSettings() {
+    state.settings = {
+      defaultQuality: setDefaultQuality.value,
+      playerMode: setPlayerModeSelect.value,
+      defaultSpeed: setDefaultSpeed.value,
+      autoCaptions: setAutoCaptions.checked,
+      autoplayNext: setAutoplayNext.checked,
+      aiLang: setAiLang.value,
+      aiStyle: setAiStyle.value
+    };
+    persist("streamai_settings", state.settings);
+    showToast("Settings saved");
+  }
+
+  [setDefaultQuality, setPlayerModeSelect, setDefaultSpeed, setAutoCaptions, setAutoplayNext, setAiLang, setAiStyle].forEach((el) => {
+    el.addEventListener("change", saveSettings);
+  });
+
+  setClearWatchBtn.addEventListener("click", () => {
+    state.history = [];
+    persist("streamai_history", state.history);
+    renderHomeHistoryStrip();
+    showToast("Watch history cleared");
+  });
+  setClearChatsBtn.addEventListener("click", () => {
+    state.chats = {};
+    persist("streamai_chats_v2", state.chats);
+    showToast("AI chat history cleared");
+  });
+  setClearLibraryBtn.addEventListener("click", () => {
+    state.saved = [];
+    state.playlists = [{ id: "pl_favorites", name: "Favorites", videos: [], createdAt: Date.now() }];
+    persist("streamai_saved", state.saved);
+    persist("streamai_playlists", state.playlists);
+    showToast("Saved videos & playlists cleared");
+  });
+
+  exportDataBtn.addEventListener("click", () => {
+    const dump = {
+      exportedAt: new Date().toISOString(),
+      settings: state.settings,
+      history: state.history,
+      saved: state.saved,
+      playlists: state.playlists,
+      chats: state.chats
+    };
+    const blob = new Blob([JSON.stringify(dump, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "streamai-backup.json";
+    a.click();
+    showToast("Backup downloaded");
+  });
+
+  // Dual-Track / Quality Player Controls
+  function pauseMedia() {
+    try { videoEl.pause(); } catch {}
+    try { audioEl.pause(); } catch {}
+    try { embedEl.src = ""; } catch {}
+  }
+
+  function applyPlayerMode(mode, videoId) {
+    state.playerMode = mode;
+    if (mode === "direct") {
+      embedEl.classList.add("hidden");
+      embedEl.src = "";
+      videoEl.classList.remove("hidden");
+      customControlsBar.classList.remove("hidden");
+      playerTapLayer.classList.remove("hidden");
+      modeToggleBtn.textContent = "Embed";
+    } else {
+      pauseMedia();
+      videoEl.removeAttribute("src");
+      videoEl.load();
+      audioEl.removeAttribute("src");
+      audioEl.load();
+      videoEl.classList.add("hidden");
+      customControlsBar.classList.add("hidden");
+      playerTapLayer.classList.add("hidden");
+      playerLoader.classList.add("hidden");
+      embedEl.classList.remove("hidden");
+      embedEl.src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0&modestbranding=1`;
+      streamModeBadge.textContent = "Clean Embed";
+      streamModeBadge.style.color = "#93c5fd";
+      modeToggleBtn.textContent = "Direct";
+    }
+  }
+
+  function loadStreamQuality(videoId, qValue, resumeTime = 0, shouldPlay = true) {
+    const qInfo = (state.currentVideo?.qualities || []).find((q) => q.value === qValue);
+    const isDual = qInfo ? !!qInfo.dual : qValue !== "360";
+    state.currentQuality = qValue;
+    state.isDualTrack = isDual;
+
+    playerLoader.classList.remove("hidden");
+    playerLoaderText.textContent = `Loading ${qValue}p ad-free stream...`;
+
+    videoEl.src = `/api/stream?id=${encodeURIComponent(videoId)}&q=${encodeURIComponent(qValue)}`;
+    if (isDual) {
+      videoEl.muted = true;
+      audioEl.volume = videoEl.volume;
+      audioEl.src = `/api/stream?id=${encodeURIComponent(videoId)}&q=audio`;
+      audioEl.playbackRate = Number(speedSelect.value) || 1;
+      const onAudioLoaded = () => {
+        audioEl.removeEventListener("loadedmetadata", onAudioLoaded);
+        if (resumeTime > 1 && (!audioEl.duration || resumeTime < audioEl.duration - 2)) {
+          audioEl.currentTime = resumeTime;
+        }
+        if (!videoEl.paused) audioEl.play().catch(() => {});
+      };
+      audioEl.addEventListener("loadedmetadata", onAudioLoaded);
+    } else {
+      videoEl.muted = false;
+      audioEl.pause();
+      audioEl.removeAttribute("src");
+      audioEl.load();
+    }
+
+    videoEl.playbackRate = Number(speedSelect.value) || 1;
+    streamModeBadge.textContent = `Ad-Free ${qValue}p` + (Number(qValue) >= 720 ? " HD" : "");
+    streamModeBadge.style.color = "#4ade80";
+
+    const onLoaded = () => {
+      videoEl.removeEventListener("loadedmetadata", onLoaded);
+      if (resumeTime > 1 && videoEl.duration && resumeTime < videoEl.duration - 2) {
+        videoEl.currentTime = resumeTime;
+        if (isDual && audioEl.readyState >= 1) audioEl.currentTime = resumeTime;
+      }
+      if (shouldPlay) {
+        if (isDual) {
+          audioEl.play().then(() => {
+            videoEl.play().catch(() => {});
+          }).catch(() => {
+            videoEl.pause();
+            playPauseBtn.textContent = "Play";
+            showToast("Tap Play to start with audio");
+          });
+        } else {
+          videoEl.play().catch(() => {
+            playPauseBtn.textContent = "Play";
+          });
+        }
+      }
+    };
+    videoEl.addEventListener("loadedmetadata", onLoaded);
+  }
+
+  async function openVideo(item, updateHash = true, opts = {}) {
+    const vid = item.id;
+    if (!opts.fromQueue) {
+      state.queue = [];
+      state.queueIndex = -1;
+    }
+    switchTab("watch", false);
+    if (updateHash) history.pushState(null, "", `#watch=${vid}`);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+
+    state.currentVideo = { ...item };
+    watchTitle.textContent = item.title || "Loading...";
+    watchChannel.textContent = item.channel || "";
+    watchStats.textContent = [item.views, item.duration || item.duration_str].filter(Boolean).join(" • ");
+    descPanel.classList.add("hidden");
+    chaptersList.classList.add("hidden");
+    watchDesc.textContent = "";
+    relatedList.innerHTML = `<p class="muted-meta">Loading related videos...</p>`;
+    updateSaveButtonUI();
+    renderPlaylistQueue();
+
+    // Apply settings
+    speedSelect.value = state.settings.defaultSpeed || "1";
+    state.captionsOn = !!state.settings.autoCaptions;
+    ccBtn.classList.toggle("active", state.captionsOn);
+
+    const startMode = opts.prefetchedDetails?.is_external_url ? "direct" : (state.settings.playerMode || "direct");
+    applyPlayerMode(startMode, vid);
+
+    const resumeSec = item.lastPos || 0;
+    if (startMode === "direct") {
+      pauseMedia();
+      videoEl.removeAttribute("src");
+      videoEl.load();
+      videoEl.poster = item.thumbnail || (vid.startsWith("u_") ? "" : `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`);
+      qualitySelect.innerHTML = `<option value="360">Loading...</option>`;
+      playerLoader.classList.remove("hidden");
+      playerLoaderText.textContent = "Preparing ad-free stream...";
+    }
+
+    aiContextStatus.textContent = "Loading video context...";
+    initWatchAiThread(vid, item.title, item.channel, item.thumbnail);
+
+    try {
+      let details = opts.prefetchedDetails;
+      if (!details) {
+        const res = await fetch(`/api/video?id=${encodeURIComponent(vid)}`);
+        details = await res.json();
+        if (!state.currentVideo || state.currentVideo.id !== vid) return;
+        if (details.error) throw new Error(details.error);
+      }
+
+      modeToggleBtn.classList.toggle("hidden", !!details.is_external_url);
+
+      state.currentVideo = details;
+      watchTitle.textContent = details.title;
+      watchChannel.textContent = details.channel;
+      watchStats.textContent = [details.views, details.duration_str].filter(Boolean).join(" • ");
+      watchDesc.textContent = details.description || "No description available.";
+      saveWatchHistory(details, resumeSec);
+      updateSaveButtonUI();
+
+      // Update chat card metadata
+      if (state.chats[vid]) {
+        state.chats[vid].title = details.title;
+        state.chats[vid].channel = details.channel;
+        state.chats[vid].thumbnail = details.thumbnail;
+        persist("streamai_chats_v2", state.chats);
+      }
+
+      if (details.chapters && details.chapters.length) {
+        chaptersList.classList.remove("hidden");
+        chaptersList.innerHTML = details.chapters
+          .map((c) => `<button type="button" class="chapter-pill" data-sec="${c.start}"><span>${escapeHtml(c.time_str)}</span>${escapeHtml(c.title)}</button>`)
+          .join("");
+      }
+
+      if (details.has_direct_stream && startMode === "direct") {
+        const qs = details.qualities || [{ label: "360p", value: "360", dual: false }];
+        qualitySelect.innerHTML = qs
+          .map((q) => `<option value="${escapeHtml(q.value)}">${escapeHtml(q.label)}</option>`)
+          .join("");
+
+        const prefQ = state.settings.defaultQuality;
+        const chosenQ = qs.some((q) => q.value === prefQ) ? prefQ : (details.default_quality || qs[0].value);
+        qualitySelect.value = chosenQ;
+        captionTrack.src = `/api/captions?id=${encodeURIComponent(vid)}`;
+        loadStreamQuality(vid, chosenQ, resumeSec, true);
+      } else if (!details.has_direct_stream && startMode === "direct") {
+        applyPlayerMode("embed", vid);
+        showToast("Switched to clean embed for this video");
+      }
+
+      if (videoEl.textTracks && videoEl.textTracks[0]) {
+        videoEl.textTracks[0].mode = state.captionsOn ? "showing" : "hidden";
+      }
+
+      aiContextStatus.textContent =
+        details.transcript_count > 0
+          ? `Transcript ready (${details.caption_lang || "auto"}) • Ask anything`
+          : "Video metadata ready • Ask anything";
+
+      renderRelated(details.related || []);
+    } catch {
+      if (state.currentVideo && state.currentVideo.id === vid) {
+        aiContextStatus.textContent = "Metadata mode • Ask anything";
+        relatedList.innerHTML = `<p class="muted-meta">Could not load related videos.</p>`;
+      }
+    }
+  }
+
+  function renderPlaylistQueue() {
+    if (!state.queue.length) {
+      playlistQueueBox.classList.add("hidden");
+      return;
+    }
+    playlistQueueBox.classList.remove("hidden");
+    queueList.innerHTML = state.queue
+      .map(
+        (v, idx) => `
+      <div class="related-card ${idx === state.queueIndex ? "active-queue" : ""}" data-qidx="${idx}">
+        <div class="related-thumb">
+          <img src="${escapeHtml(v.thumbnail)}" alt="" loading="lazy" />
+          ${v.duration ? `<span class="duration-pill">${escapeHtml(v.duration)}</span>` : ""}
+        </div>
+        <div class="related-info">
+          <div class="related-title">${idx + 1}. ${escapeHtml(v.title)}</div>
+          <div class="related-sub">${escapeHtml(v.channel)}</div>
+        </div>
+      </div>`
+      )
+      .join("");
+  }
+
+  queueList.addEventListener("click", (e) => {
+    const card = e.target.closest(".related-card");
+    if (!card) return;
+    const idx = Number(card.dataset.qidx);
+    if (!Number.isNaN(idx) && state.queue[idx]) {
+      state.queueIndex = idx;
+      openVideo(state.queue[idx], true, { fromQueue: true });
+    }
+  });
+  exitQueueBtn.addEventListener("click", () => {
+    state.queue = [];
+    state.queueIndex = -1;
+    renderPlaylistQueue();
+  });
+
+  function renderRelated(items) {
+    if (!items.length) {
+      relatedList.innerHTML = `<p class="muted-meta">No related videos found.</p>`;
+      return;
+    }
+    relatedList.innerHTML = items
+      .map(
+        (v) => `
+      <div class="related-card" data-id="${escapeHtml(v.id)}">
+        <div class="related-thumb">
+          <img src="${escapeHtml(v.thumbnail)}" alt="" loading="lazy" />
+          ${v.duration ? `<span class="duration-pill">${escapeHtml(v.duration)}</span>` : ""}
+        </div>
+        <div class="related-info">
+          <div class="related-title">${escapeHtml(v.title)}</div>
+          <div class="related-sub">${escapeHtml(v.channel)}</div>
+          <div class="related-sub">${escapeHtml(v.views || "")}</div>
+        </div>
+      </div>`
+      )
+      .join("");
+  }
+
+  relatedList.addEventListener("click", (e) => {
+    const card = e.target.closest(".related-card");
+    if (!card || !state.currentVideo?.related) return;
+    const item = state.currentVideo.related.find((v) => v.id === card.dataset.id);
+    if (item) openVideo(item);
+  });
+
+  // Synced Video + Audio Events
+  videoEl.addEventListener("waiting", () => {
+    if (state.playerMode === "direct") {
+      playerLoader.classList.remove("hidden");
+      playerLoaderText.textContent = "Buffering...";
+      if (state.isDualTrack) audioEl.pause();
+    }
+  });
+  videoEl.addEventListener("canplay", () => playerLoader.classList.add("hidden"));
+  videoEl.addEventListener("playing", () => {
+    playerLoader.classList.add("hidden");
+    playPauseBtn.textContent = "Pause";
+    if (state.isDualTrack) {
+      if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.25) {
+        audioEl.currentTime = videoEl.currentTime;
+      }
+      audioEl.play().catch(() => {});
+    }
+    scheduleControlsAutoHide();
+  });
+  videoEl.addEventListener("pause", () => {
+    playPauseBtn.textContent = "Play";
+    if (state.isDualTrack) audioEl.pause();
+    playerFrame.classList.remove("controls-hidden");
+  });
+  videoEl.addEventListener("seeking", () => {
+    if (state.isDualTrack) audioEl.currentTime = videoEl.currentTime;
+  });
+  videoEl.addEventListener("ended", () => {
+    if (state.isDualTrack) audioEl.pause();
+    if (!state.settings.autoplayNext) return;
+    if (state.queue.length && state.queueIndex + 1 < state.queue.length) {
+      state.queueIndex += 1;
+      openVideo(state.queue[state.queueIndex], true, { fromQueue: true });
+    } else if (state.currentVideo?.related?.length) {
+      openVideo(state.currentVideo.related[0]);
+    }
+  });
+  videoEl.addEventListener("error", () => {
+    if (state.playerMode === "direct" && state.currentVideo?.id) {
+      if (state.currentQuality !== "360") {
+        showToast("HD stream error — switching to 360p");
+        qualitySelect.value = "360";
+        loadStreamQuality(state.currentVideo.id, "360", videoEl.currentTime || 0, true);
+      } else if (!state.currentVideo.is_external_url) {
+        applyPlayerMode("embed", state.currentVideo.id);
+        showToast("Direct stream unavailable — using clean embed");
+      } else {
+        playerLoader.classList.add("hidden");
+        showToast("Stream error — try Download option");
+      }
+    }
+  });
+
+  let lastHistTick = 0;
+  videoEl.addEventListener("timeupdate", () => {
+    const cur = videoEl.currentTime || 0;
+    const dur = videoEl.duration || 0;
+    timeDisplay.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+    aiTimePill.textContent = `@ ${formatTime(cur)}`;
+    if (dur > 0 && !seekSlider._dragging) {
+      seekSlider.value = (cur / dur) * 100;
+    }
+    if (state.isDualTrack && !videoEl.paused && Math.abs(audioEl.currentTime - cur) > 0.3) {
+      audioEl.currentTime = cur;
+    }
+    if (state.currentVideo && Date.now() - lastHistTick > 5000) {
+      lastHistTick = Date.now();
+      saveWatchHistory(state.currentVideo, cur);
+    }
+  });
+
+  // Custom Player Controls & Fullscreen Auto-hide
+  function scheduleControlsAutoHide() {
+    clearTimeout(scheduleControlsAutoHide._t);
+    playerFrame.classList.remove("controls-hidden");
+    if (document.fullscreenElement === playerFrame && !videoEl.paused) {
+      scheduleControlsAutoHide._t = setTimeout(() => {
+        playerFrame.classList.add("controls-hidden");
+      }, 3000);
+    }
+  }
+
+  playerFrame.addEventListener("mousemove", scheduleControlsAutoHide);
+  document.addEventListener("fullscreenchange", () => {
+    const isFs = document.fullscreenElement === playerFrame;
+    fsBtn.textContent = isFs ? "Exit" : "Full";
+    if (!isFs) playerFrame.classList.remove("controls-hidden");
+    else scheduleControlsAutoHide();
+  });
+
+  let lastTapTime = 0;
+  playerTapLayer.addEventListener("click", (e) => {
+    const now = Date.now();
+    const rect = playerTapLayer.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / rect.width;
+    if (now - lastTapTime < 280) {
+      // Double tap left/right seek
+      if (relX < 0.35) {
+        seekTo(Math.max(0, (videoEl.currentTime || 0) - 10));
+        showToast("-10s");
+      } else if (relX > 0.65) {
+        seekTo((videoEl.currentTime || 0) + 10);
+        showToast("+10s");
+      }
+      lastTapTime = 0;
+      return;
+    }
+    lastTapTime = now;
+
+    if (document.fullscreenElement === playerFrame) {
+      if (playerFrame.classList.contains("controls-hidden")) {
+        scheduleControlsAutoHide();
+      } else {
+        if (videoEl.paused) videoEl.play().catch(() => {});
+        else videoEl.pause();
+      }
+    } else {
+      if (videoEl.paused) videoEl.play().catch(() => {});
+      else videoEl.pause();
+    }
+  });
+
+  playPauseBtn.addEventListener("click", () => {
+    if (videoEl.paused) videoEl.play().catch(() => {});
+    else videoEl.pause();
+  });
+  rewBtn.addEventListener("click", () => seekTo(Math.max(0, (videoEl.currentTime || 0) - 10)));
+  fwdBtn.addEventListener("click", () => seekTo((videoEl.currentTime || 0) + 10));
+
+  seekSlider.addEventListener("input", () => {
+    seekSlider._dragging = true;
+    if (videoEl.duration) {
+      const target = (seekSlider.value / 100) * videoEl.duration;
+      timeDisplay.textContent = `${formatTime(target)} / ${formatTime(videoEl.duration)}`;
+    }
+  });
+  seekSlider.addEventListener("change", () => {
+    seekSlider._dragging = false;
+    if (videoEl.duration) seekTo((seekSlider.value / 100) * videoEl.duration);
+  });
+
+  qualitySelect.addEventListener("change", () => {
+    if (!state.currentVideo) return;
+    const q = qualitySelect.value;
+    const t = videoEl.currentTime || 0;
+    const wasPlaying = !videoEl.paused;
+    loadStreamQuality(state.currentVideo.id, q, t, wasPlaying);
+    showToast(`Quality switched to ${q}p`);
+  });
+
+  speedSelect.addEventListener("change", () => {
+    const rate = Number(speedSelect.value) || 1;
+    videoEl.playbackRate = rate;
+    audioEl.playbackRate = rate;
+  });
+
+  ccBtn.addEventListener("click", () => {
+    state.captionsOn = !state.captionsOn;
+    ccBtn.classList.toggle("active", state.captionsOn);
+    if (videoEl.textTracks && videoEl.textTracks[0]) {
+      videoEl.textTracks[0].mode = state.captionsOn ? "showing" : "hidden";
+    }
+    showToast(state.captionsOn ? "Captions ON" : "Captions OFF");
+  });
+
+  pipBtn.addEventListener("click", async () => {
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else if (videoEl.requestPictureInPicture) await videoEl.requestPictureInPicture();
+    } catch {
+      showToast("Picture-in-Picture not supported");
+    }
+  });
+
+  theaterBtn.addEventListener("click", () => {
+    watchView.classList.toggle("theater-mode");
+    theaterBtn.classList.toggle("active", watchView.classList.contains("theater-mode"));
+  });
+
+  modeToggleBtn.addEventListener("click", () => {
+    if (!state.currentVideo) return;
+    if (state.playerMode === "direct") {
+      applyPlayerMode("embed", state.currentVideo.id);
+    } else {
+      applyPlayerMode("direct", state.currentVideo.id);
+      loadStreamQuality(state.currentVideo.id, state.currentQuality || "360", 0, true);
+    }
+  });
+
+  fsBtn.addEventListener("click", async () => {
+    try {
+      if (document.fullscreenElement === playerFrame) {
+        await document.exitFullscreen();
+        if (screen.orientation?.unlock) screen.orientation.unlock();
+      } else if (playerFrame.requestFullscreen) {
+        await playerFrame.requestFullscreen();
+        if (screen.orientation?.lock) screen.orientation.lock("landscape").catch(() => {});
+      } else if (videoEl.webkitEnterFullscreen) {
+        videoEl.webkitEnterFullscreen();
+      }
+    } catch {
+      if (videoEl.webkitEnterFullscreen) videoEl.webkitEnterFullscreen();
+    }
+  });
+
+  function seekTo(sec) {
+    if (state.playerMode !== "direct") {
+      showToast("Switch to Direct mode for timestamp jump");
+      return;
+    }
+    const target = Math.max(0, sec);
+    videoEl.currentTime = target;
+    if (state.isDualTrack) audioEl.currentTime = target;
+    videoEl.play().catch(() => {});
+  }
+
+  function openDownloadModal(video) {
+    if (!video || !video.id) return;
+    downloadModalTitle.textContent = video.title || "Video Download";
+    const opts = video.download_options && video.download_options.length
+      ? video.download_options
+      : [{ q: state.currentQuality || "360", label: "Download Video (MP4)", ext: "mp4", hasAudio: true }];
+    downloadOptionsList.innerHTML = opts
+      .map(
+        (o) => `
+      <a class="dl-option-row" href="/api/download?id=${encodeURIComponent(video.id)}&amp;q=${encodeURIComponent(o.q)}" download>
+        <span>${escapeHtml(o.label)}</span>
+        <span class="dl-tag">Download</span>
+      </a>`
+      )
+      .join("");
+    downloadModal.classList.remove("hidden");
+  }
+
+  closeDownloadModalBtn.addEventListener("click", () => downloadModal.classList.add("hidden"));
+  downloadModal.addEventListener("click", (e) => {
+    if (e.target === downloadModal) downloadModal.classList.add("hidden");
+  });
+
+  watchDownloadBtn.addEventListener("click", () => openDownloadModal(state.currentVideo));
+  saveVideoBtn.addEventListener("click", () => toggleSaveVideo(state.currentVideo));
+  addPlaylistBtn.addEventListener("click", () => {
+    if (state.currentVideo) openPlaylistModal(state.currentVideo);
+  });
+  toggleDescBtn.addEventListener("click", () => descPanel.classList.toggle("hidden"));
+  chaptersList.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chapter-pill");
+    if (btn) seekTo(Number(btn.dataset.sec || 0));
+  });
+
+  // AI Assistant & Persistent Chat History
+  function initWatchAiThread(videoId, title, channel, thumbnail) {
+    if (!state.chats[videoId]) {
+      state.chats[videoId] = {
+        videoId,
+        title: title || "YouTube Video",
+        channel: channel || "",
+        thumbnail: thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        updatedAt: Date.now(),
+        messages: [
+          {
+            role: "assistant",
+            content: `Namaste! Main **StreamAI Assistant** hoon. Aap **${title || "is video"}** ke baare me ya koi bhi general sawaal neeche pooch sakte hain!`
+          }
+        ]
+      };
+      persist("streamai_chats_v2", state.chats);
+    }
+    renderAiBoxMessages(aiMessages, videoId);
+  }
+
+  function renderAiBoxMessages(container, chatId) {
+    const msgs = state.chats[chatId]?.messages || [];
+    container.innerHTML = msgs
+      .map((m) => {
+        if (m.role === "user") {
+          return `<div class="ai-msg user">${escapeHtml(m.content)}</div>`;
+        }
+        return `<div class="ai-msg assistant">${renderSafeMarkdown(m.content)}${
+          m.model ? `<span class="ai-model-tag">Free AI • ${escapeHtml(m.model)}</span>` : ""
+        }</div>`;
+      })
+      .join("");
+    container.scrollTop = container.scrollHeight;
+  }
+
+  aiMessages.addEventListener("click", (e) => {
+    const tsBtn = e.target.closest(".ts-link");
+    if (tsBtn) seekTo(parseTimeToSec(tsBtn.dataset.seek || "0:00"));
+  });
+
+  async function sendAiRequest(chatId, promptText, curTime, videoMeta, msgContainer, sendBtn, flagKey) {
+    const q = promptText.trim();
+    if (!q) return;
+
+    if (!state.chats[chatId]) {
+      state.chats[chatId] = {
+        videoId: chatId,
+        title: videoMeta?.title || "AI Chat",
+        channel: videoMeta?.channel || "",
+        thumbnail: videoMeta?.thumbnail || "",
+        updatedAt: Date.now(),
+        messages: []
+      };
+    }
+
+    state.chats[chatId].messages.push({ role: "user", content: q });
+    state.chats[chatId].updatedAt = Date.now();
+    persist("streamai_chats_v2", state.chats);
+    renderAiBoxMessages(msgContainer, chatId);
+
+    if (flagKey === "watch") state.aiBusy = true;
+    else state.generalAiBusy = true;
+
+    sendBtn.disabled = true;
+    sendBtn.textContent = "Thinking...";
+
+    const typingEl = document.createElement("div");
+    typingEl.className = "ai-msg assistant";
+    typingEl.textContent = "Soch raha hoon...";
+    msgContainer.appendChild(typingEl);
+    msgContainer.scrollTop = msgContainer.scrollHeight;
+
+    try {
+      const apiMessages = state.chats[chatId].messages
+        .filter((m, idx) => !(idx === 0 && m.role === "assistant"))
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoId: chatId,
+          currentTime: Math.floor(curTime || 0),
+          messages: apiMessages,
+          videoMeta,
+          aiLang: state.settings.aiLang,
+          aiStyle: state.settings.aiStyle
+        })
+      });
+      const data = await res.json();
+      state.chats[chatId].messages.push({
+        role: "assistant",
+        content: data.reply || "Sorry, koi jawaab nahi mil paya.",
+        model: data.model || ""
+      });
+      state.chats[chatId].updatedAt = Date.now();
+      persist("streamai_chats_v2", state.chats);
+    } catch {
+      state.chats[chatId].messages.push({
+        role: "assistant",
+        content: "Temporary network error aaya hai. Kripya dubara try karein."
+      });
+    } finally {
+      if (flagKey === "watch") state.aiBusy = false;
+      else state.generalAiBusy = false;
+      sendBtn.disabled = false;
+      sendBtn.textContent = "Ask AI";
+      renderAiBoxMessages(msgContainer, chatId);
+    }
+  }
+
+  aiForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (state.aiBusy || !state.currentVideo) return;
+    const val = aiInput.value;
+    if (!val.trim()) return;
+    aiInput.value = "";
+    sendAiRequest(
+      state.currentVideo.id,
+      val,
+      videoEl.currentTime || 0,
+      {
+        title: state.currentVideo.title,
+        channel: state.currentVideo.channel,
+        description: state.currentVideo.description || ""
+      },
+      aiMessages,
+      aiSendBtn,
+      "watch"
+    );
+  });
+
+  aiQuickPrompts.addEventListener("click", (e) => {
+    const chip = e.target.closest(".ai-chip");
+    if (!chip || state.aiBusy || !state.currentVideo) return;
+    sendAiRequest(
+      state.currentVideo.id,
+      chip.dataset.prompt || chip.textContent,
+      videoEl.currentTime || 0,
+      {
+        title: state.currentVideo.title,
+        channel: state.currentVideo.channel,
+        description: state.currentVideo.description || ""
+      },
+      aiMessages,
+      aiSendBtn,
+      "watch"
+    );
+  });
+
+  clearAiBtn.addEventListener("click", () => {
+    if (!state.currentVideo) return;
+    delete state.chats[state.currentVideo.id];
+    persist("streamai_chats_v2", state.chats);
+    initWatchAiThread(
+      state.currentVideo.id,
+      state.currentVideo.title,
+      state.currentVideo.channel,
+      state.currentVideo.thumbnail
+    );
+  });
+
+  // =========================================================
+  // Guard Cam (Human Detection + Black Screen + Cloud Vault)
+  // =========================================================
+  const guard = {
+    username: null,
+    captures: [],
+    stream: null,
+    running: false,
+    blackActive: false,
+    wakeLock: null,
+    model: null,
+    detectorType: "loading",
+    lastUploadAt: 0,
+    prevFrameData: null,
+    loopTimer: null,
+    syncTimer: null
+  };
+
+  function updateGuardAuthUI() {
+    const loggedIn = !!guard.username;
+    guardAuthCard.classList.toggle("hidden", loggedIn);
+    guardDashboard.classList.toggle("hidden", !loggedIn);
+    if (loggedIn) {
+      guardActiveUser.textContent = `@${guard.username}`;
+      refreshGuardCaptures();
+      startGuardAutoSync();
+    } else {
+      stopGuardCamera();
+      stopGuardAutoSync();
+    }
+  }
+
+  async function initGuardView() {
+    try {
+      const res = await fetch("/api/guard/session");
+      const data = await res.json();
+      guard.username = data.username || null;
+    } catch {
+      guard.username = null;
+    }
+    updateGuardAuthUI();
+  }
+
+  async function submitGuardAuth(endpoint) {
+    const username = guardUsernameInput.value.trim().toLowerCase();
+    const password = guardPasswordInput.value;
+    if (!username || !password) {
+      showToast("Username aur password daalein");
+      return;
+    }
+    guardLoginBtn.disabled = true;
+    guardRegisterBtn.disabled = true;
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password })
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || "Auth failed");
+      guard.username = data.username;
+      guardPasswordInput.value = "";
+      updateGuardAuthUI();
+      showToast(`Guard Vault logged in: @${guard.username}`);
+    } catch (err) {
+      showToast(err.message || "Auth failed");
+    } finally {
+      guardLoginBtn.disabled = false;
+      guardRegisterBtn.disabled = false;
+    }
+  }
+
+  guardAuthForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitGuardAuth("/api/guard/login");
+  });
+  guardRegisterBtn.addEventListener("click", () => submitGuardAuth("/api/guard/register"));
+
+  guardLogoutBtn.addEventListener("click", async () => {
+    await fetch("/api/guard/logout", { method: "POST" }).catch(() => {});
+    guard.username = null;
+    guard.captures = [];
+    updateGuardAuthUI();
+    showToast("Guard Cam logged out");
+  });
+
+  function loadScriptOnce(id, src) {
+    return new Promise((resolve, reject) => {
+      if (document.getElementById(id)) {
+        resolve();
+        return;
+      }
+      const s = document.createElement("script");
+      s.id = id;
+      s.src = src;
+      s.async = true;
+      s.onload = resolve;
+      s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+
+  async function ensureHumanDetector() {
+    if (guard.model) return "coco-ssd";
+    guardStatusText.textContent = "Loading AI Human Detection model...";
+    try {
+      await loadScriptOnce("tfjsScript", "https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js");
+      await loadScriptOnce("cocoSsdScript", "https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js");
+      if (window.cocoSsd?.load) {
+        guard.model = await window.cocoSsd.load({ base: "lite_mobilenet_v2" });
+        guard.detectorType = "COCO-SSD AI";
+        return "coco-ssd";
+      }
+    } catch {}
+    guard.detectorType = "Motion Fallback";
+    return "motion";
+  }
+
+  async function acquireWakeLock() {
+    try {
+      if ("wakeLock" in navigator && !guard.wakeLock) {
+        guard.wakeLock = await navigator.wakeLock.request("screen");
+        guard.wakeLock.addEventListener("release", () => {
+          guard.wakeLock = null;
+        });
+      }
+    } catch {}
+  }
+
+  function releaseWakeLock() {
+    try {
+      if (guard.wakeLock) {
+        guard.wakeLock.release();
+        guard.wakeLock = null;
+      }
+    } catch {}
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && guard.blackActive) {
+      acquireWakeLock();
+    }
+  });
+
+  async function startGuardCamera() {
+    if (guard.running) {
+      stopGuardCamera();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      showToast("Browser camera API supported nahi hai (HTTPS/localhost chahiye)");
+      return;
+    }
+    try {
+      guardStartBtn.disabled = true;
+      const facing = guardCameraSelect.value || "environment";
+      guard.stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: facing, width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      guardVideo.srcObject = guard.stream;
+      await guardVideo.play();
+      guard.running = true;
+      guard.prevFrameData = null;
+      guardStartBtn.textContent = "Stop Camera";
+      guardBlackModeBtn.disabled = false;
+      guardTestCaptureBtn.disabled = false;
+      guardStatusBadge.textContent = "Active";
+      guardStatusBadge.style.color = "#4ade80";
+
+      await ensureHumanDetector();
+      guardStatusText.textContent = `Watching (${guard.detectorType}) — Koi human aate hi photo upload hogi`;
+      runGuardDetectionLoop();
+    } catch (err) {
+      showToast("Camera permission denied ya camera unavailable");
+      stopGuardCamera();
+    } finally {
+      guardStartBtn.disabled = false;
+    }
+  }
+
+  function stopGuardCamera() {
+    guard.running = false;
+    clearTimeout(guard.loopTimer);
+    if (guard.stream) {
+      guard.stream.getTracks().forEach((t) => t.stop());
+      guard.stream = null;
+    }
+    guardVideo.srcObject = null;
+    const ctx = guardOverlayCanvas.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, guardOverlayCanvas.width, guardOverlayCanvas.height);
+    guardStartBtn.textContent = "Start Detection";
+    guardBlackModeBtn.disabled = true;
+    guardTestCaptureBtn.disabled = true;
+    guardStatusBadge.textContent = "Idle";
+    guardStatusBadge.style.color = "#9aa4bd";
+    guardStatusText.textContent = "Camera band hai.";
+    exitBlackGuardMode(true);
+  }
+
+  async function captureAndUploadGuardFrame(confidence, detectorLabel) {
+    if (!guard.running || !guard.username || !guardVideo.videoWidth) return;
+    const w = guardVideo.videoWidth;
+    const h = guardVideo.videoHeight;
+    guardCaptureCanvas.width = w;
+    guardCaptureCanvas.height = h;
+    const ctx = guardCaptureCanvas.getContext("2d");
+    ctx.drawImage(guardVideo, 0, 0, w, h);
+    const dataUrl = guardCaptureCanvas.toDataURL("image/jpeg", 0.82);
+
+    try {
+      const res = await fetch("/api/guard/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageData: dataUrl,
+          confidence: Math.round(confidence * 100),
+          camera: guardCameraSelect.value,
+          detector: detectorLabel
+        })
+      });
+      if (res.ok) {
+        guardStatusText.textContent = `Human captured & uploaded! (${Math.round(confidence * 100)}%)`;
+        if (!guard.blackActive) refreshGuardCaptures();
+      }
+    } catch {}
+  }
+
+  function detectMotionFallback(w, h) {
+    guardCaptureCanvas.width = 160;
+    guardCaptureCanvas.height = 120;
+    const ctx = guardCaptureCanvas.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(guardVideo, 0, 0, 160, 120);
+    const frame = ctx.getImageData(0, 0, 160, 120).data;
+    if (!guard.prevFrameData) {
+      guard.prevFrameData = frame;
+      return 0;
+    }
+    let changed = 0;
+    for (let i = 0; i < frame.length; i += 16) {
+      const diff = Math.abs(frame[i] - guard.prevFrameData[i]) +
+        Math.abs(frame[i + 1] - guard.prevFrameData[i + 1]) +
+        Math.abs(frame[i + 2] - guard.prevFrameData[i + 2]);
+      if (diff > 75) changed++;
+    }
+    guard.prevFrameData = frame;
+    const ratio = changed / (frame.length / 16);
+    return ratio > 0.08 ? Math.min(0.95, 0.55 + ratio) : 0;
+  }
+
+  async function runGuardDetectionLoop() {
+    if (!guard.running) return;
+    const vw = guardVideo.videoWidth;
+    const vh = guardVideo.videoHeight;
+    if (vw > 0 && vh > 0) {
+      guardOverlayCanvas.width = vw;
+      guardOverlayCanvas.height = vh;
+      const octx = guardOverlayCanvas.getContext("2d");
+      octx.clearRect(0, 0, vw, vh);
+
+      const minConf = Number(guardConfSelect.value || 0.65);
+      const cooldownMs = Number(guardCooldownSelect.value || 10000);
+      let bestConf = 0;
+
+      if (guard.model) {
+        try {
+          const preds = await guard.model.detect(guardVideo);
+          for (const p of preds) {
+            if (p.class === "person" && p.score >= minConf) {
+              bestConf = Math.max(bestConf, p.score);
+              const [x, y, bw, bh] = p.bbox;
+              octx.strokeStyle = "#22c55e";
+              octx.lineWidth = 3;
+              octx.strokeRect(x, y, bw, bh);
+              octx.fillStyle = "#22c55e";
+              octx.font = "bold 14px sans-serif";
+              octx.fillText(`Human ${Math.round(p.score * 100)}%`, x + 4, Math.max(16, y - 6));
+            }
+          }
+        } catch {}
+      } else {
+        const mScore = detectMotionFallback(vw, vh);
+        if (mScore >= minConf) bestConf = mScore;
+      }
+
+      if (bestConf >= minConf && Date.now() - guard.lastUploadAt >= cooldownMs) {
+        guard.lastUploadAt = Date.now();
+        await captureAndUploadGuardFrame(bestConf, guard.detectorType);
+      }
+    }
+    if (guard.running) {
+      guard.loopTimer = setTimeout(runGuardDetectionLoop, guard.model ? 650 : 900);
+    }
+  }
+
+  guardStartBtn.addEventListener("click", startGuardCamera);
+  guardTestCaptureBtn.addEventListener("click", () => captureAndUploadGuardFrame(1.0, "Manual Test"));
+
+  // Black Screen Guard Mode + Double-Tap / Long-Press / PIN Wake
+  async function enterBlackGuardMode() {
+    if (!guard.running) {
+      showToast("Pehle Start Detection dabayein");
+      return;
+    }
+    guard.blackActive = true;
+    blackGuardPinBox.classList.add("hidden");
+    blackGuardHint.classList.remove("faded");
+    blackGuardOverlay.classList.remove("hidden");
+    await acquireWakeLock();
+    try {
+      if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {}
+    clearTimeout(enterBlackGuardMode._fade);
+    enterBlackGuardMode._fade = setTimeout(() => blackGuardHint.classList.add("faded"), 3500);
+  }
+
+  function exitBlackGuardMode(force = false) {
+    if (!guard.blackActive && !force) return;
+    const pin = guardPinInput.value.trim();
+    if (pin && !force) {
+      blackGuardPinVerifyInput.value = "";
+      blackGuardPinBox.classList.remove("hidden");
+      blackGuardPinVerifyInput.focus();
+      return;
+    }
+    guard.blackActive = false;
+    blackGuardPinBox.classList.add("hidden");
+    blackGuardOverlay.classList.add("hidden");
+    releaseWakeLock();
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    if (!force) refreshGuardCaptures();
+  }
+
+  guardBlackModeBtn.addEventListener("click", enterBlackGuardMode);
+
+  let _blackLastTap = 0;
+  let _blackHoldTimer = null;
+
+  function onBlackPointerDown(e) {
+    if (e.target.closest("#blackGuardPinBox")) return;
+    _blackHoldTimer = setTimeout(() => {
+      exitBlackGuardMode(false);
+    }, 1800);
+  }
+  function onBlackPointerUp() {
+    clearTimeout(_blackHoldTimer);
+  }
+  blackGuardOverlay.addEventListener("touchstart", onBlackPointerDown, { passive: true });
+  blackGuardOverlay.addEventListener("touchend", onBlackPointerUp);
+  blackGuardOverlay.addEventListener("mousedown", onBlackPointerDown);
+  blackGuardOverlay.addEventListener("mouseup", onBlackPointerUp);
+
+  blackGuardOverlay.addEventListener("click", (e) => {
+    if (e.target.closest("#blackGuardPinBox")) return;
+    const now = Date.now();
+    if (now - _blackLastTap < 320) {
+      _blackLastTap = 0;
+      exitBlackGuardMode(false);
+    } else {
+      _blackLastTap = now;
+    }
+  });
+
+  blackGuardPinSubmitBtn.addEventListener("click", () => {
+    if (blackGuardPinVerifyInput.value.trim() === guardPinInput.value.trim()) {
+      exitBlackGuardMode(true);
+      refreshGuardCaptures();
+      showToast("Guard Screen Unlocked");
+    } else {
+      showToast("Galat PIN!");
+      blackGuardPinVerifyInput.value = "";
+    }
+  });
+  blackGuardPinCancelBtn.addEventListener("click", () => {
+    blackGuardPinBox.classList.add("hidden");
+  });
+
+  // Guard Captures Gallery
+  async function refreshGuardCaptures() {
+    if (!guard.username) return;
+    try {
+      const res = await fetch("/api/guard/captures");
+      if (res.status === 401) {
+        guard.username = null;
+        updateGuardAuthUI();
+        return;
+      }
+      const data = await res.json();
+      guard.captures = data.captures || [];
+      renderGuardGallery();
+    } catch {}
+  }
+
+  function renderGuardGallery() {
+    guardCapCount.textContent = guard.captures.length;
+    if (!guard.captures.length) {
+      guardGalleryGrid.innerHTML = `<p class="muted-meta">Abhi tak koi image capture nahi hui hai.</p>`;
+      return;
+    }
+    guardGalleryGrid.innerHTML = guard.captures
+      .map((c) => {
+        const dt = new Date(c.ts).toLocaleString();
+        const url = `/api/guard/image?id=${encodeURIComponent(c.id)}`;
+        return `
+        <div class="guard-cap-card" data-cid="${escapeHtml(c.id)}">
+          <img src="${url}" alt="Captured" loading="lazy" />
+          <div class="guard-cap-body">
+            <div><strong>${escapeHtml(c.detector || "Human")} (${c.confidence || 0}%)</strong></div>
+            <div class="muted-meta">${escapeHtml(dt)}</div>
+            <div class="guard-cap-actions">
+              <span class="text-btn" style="padding:0;">View</span>
+              <button type="button" class="text-btn danger-text js-guard-del" data-cid="${escapeHtml(c.id)}" style="padding:0;">Delete</button>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  guardGalleryGrid.addEventListener("click", async (e) => {
+    const delBtn = e.target.closest(".js-guard-del");
+    if (delBtn) {
+      e.stopPropagation();
+      await fetch("/api/guard/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: delBtn.dataset.cid })
+      }).catch(() => {});
+      refreshGuardCaptures();
+      return;
+    }
+    const card = e.target.closest(".guard-cap-card");
+    if (!card) return;
+    const cap = guard.captures.find((c) => c.id === card.dataset.cid);
+    if (!cap) return;
+    const url = `/api/guard/image?id=${encodeURIComponent(cap.id)}`;
+    guardImgModalTitle.textContent = `${cap.detector || "Human"} (${cap.confidence || 0}%)`;
+    guardImgModalPreview.src = url;
+    guardImgModalMeta.textContent = new Date(cap.ts).toLocaleString();
+    guardImgModalDownload.href = url;
+    guardImgModalDownload.download = `${cap.id}.jpg`;
+    guardImageModal.classList.remove("hidden");
+  });
+
+  closeGuardImgModalBtn.addEventListener("click", () => guardImageModal.classList.add("hidden"));
+  guardImageModal.addEventListener("click", (e) => {
+    if (e.target === guardImageModal) guardImageModal.classList.add("hidden");
+  });
+
+  guardRefreshBtn.addEventListener("click", refreshGuardCaptures);
+  guardClearAllBtn.addEventListener("click", async () => {
+    if (!guard.captures.length) return;
+    await fetch("/api/guard/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ all: true })
+    }).catch(() => {});
+    refreshGuardCaptures();
+    showToast("All captured images cleared");
+  });
+
+  function startGuardAutoSync() {
+    stopGuardAutoSync();
+    guard.syncTimer = setInterval(() => {
+      if (state.activeTab === "guard" && guard.username && guardAutoRefreshToggle.checked && !guard.blackActive) {
+        refreshGuardCaptures();
+      }
+    }, 8000);
+  }
+  function stopGuardAutoSync() {
+    clearInterval(guard.syncTimer);
+  }
+
+  // Boot
+  window.__STREAMAI_LOADED__ = true;
+  renderHomeHistoryStrip();
+  syncSettingsUI();
+  const initialHash = location.hash.match(/^#watch=([A-Za-z0-9_-]{6,20})$/);
+  if (initialHash) {
+    const vid = initialHash[1];
+    loadTrending("trending");
+    openVideo({ id: vid, title: "Loading video...", channel: "", thumbnail: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg` }, false);
+  } else {
+    loadTrending("trending");
+  }
+})();
