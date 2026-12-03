@@ -79,6 +79,7 @@
   const browseView = $("browseView");
   const libraryView = $("libraryView");
   const historyView = $("historyView");
+  const solverView = $("solverView");
   const guardView = $("guardView");
   const settingsView = $("settingsView");
   const watchView = $("watchView");
@@ -92,6 +93,7 @@
   const searchInput = $("searchInput");
   const clearSearchBtn = $("clearSearchBtn");
   const voiceBtn = $("voiceBtn");
+  const photoQuickBtn = $("photoQuickBtn");
   const installBtn = $("installBtn");
   const urlForm = $("urlForm");
   const urlInput = $("urlInput");
@@ -250,6 +252,28 @@
   const guardImgModalPreview = $("guardImgModalPreview");
   const guardImgModalMeta = $("guardImgModalMeta");
   const guardImgModalDownload = $("guardImgModalDownload");
+  // Photo Question Solver elements
+  const solverCameraInput = $("solverCameraInput");
+  const solverFileInput = $("solverFileInput");
+  const solverPreviewWrap = $("solverPreviewWrap");
+  const solverPreviewImg = $("solverPreviewImg");
+  const solverClearImgBtn = $("solverClearImgBtn");
+  const solverForm = $("solverForm");
+  const solverNoteInput = $("solverNoteInput");
+  const solverSubmitBtn = $("solverSubmitBtn");
+  const solverResultsArea = $("solverResultsArea");
+  const solverCopyBtn = $("solverCopyBtn");
+  const solverDetectedQ = $("solverDetectedQ");
+  const solverAnswerBody = $("solverAnswerBody");
+  const solverModelTag = $("solverModelTag");
+  const solverDoubtMessages = $("solverDoubtMessages");
+  const solverDoubtForm = $("solverDoubtForm");
+  const solverDoubtInput = $("solverDoubtInput");
+  const solverDoubtSendBtn = $("solverDoubtSendBtn");
+  const solverYtForm = $("solverYtForm");
+  const solverYtQueryInput = $("solverYtQueryInput");
+  const solverYtReSearchBtn = $("solverYtReSearchBtn");
+  const solverVideoGrid = $("solverVideoGrid");
   const toastEl = $("toast");
 
   function showToast(msg) {
@@ -300,35 +324,153 @@
     return 0;
   }
 
-  function renderSafeMarkdown(text) {
-    let safe = escapeHtml(text);
-    safe = safe.replace(/`([^`]+)`/g, "<code>$1</code>");
-    safe = safe.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-    safe = safe.replace(/\[?(\b\d{1,2}:\d{2}(?::\d{2})?\b)\]?/g, (match, ts) => {
+  function formatReadableMath(raw) {
+    let s = String(raw || "");
+    s = s.replace(/\\text\{([^}]*)\}/g, "$1")
+         .replace(/\\mathrm\{([^}]*)\}/g, "$1")
+         .replace(/\\mathbf\{([^}]*)\}/g, "$1");
+    for (let i = 0; i < 3; i++) {
+      s = s.replace(/\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}/g, (_, a, b) => {
+        const cleanA = /^[a-zA-Z0-9π]+$/.test(a.trim()) ? a.trim() : `(${a.trim()})`;
+        const cleanB = /^[a-zA-Z0-9π]+$/.test(b.trim()) ? b.trim() : `(${b.trim()})`;
+        return `${cleanA}/${cleanB}`;
+      });
+    }
+    s = s.replace(/\\sqrt\{([^{}]+)\}/g, "√($1)")
+         .replace(/\\sqrt\s+([a-zA-Z0-9]+)/g, "√$1")
+         .replace(/\\times/g, " × ")
+         .replace(/\\cdot/g, " · ")
+         .replace(/\\div/g, " ÷ ")
+         .replace(/\\pm/g, "±")
+         .replace(/\\approx/g, " ≈ ")
+         .replace(/\\neq/g, " ≠ ")
+         .replace(/\\leq/g, " ≤ ")
+         .replace(/\\geq/g, " ≥ ")
+         .replace(/\\(?:Rightarrow|implies)/g, " ⇒ ")
+         .replace(/\\(?:rightarrow|to)/g, " → ")
+         .replace(/\\pi\b/g, "π")
+         .replace(/\\theta\b/g, "θ")
+         .replace(/\\alpha\b/g, "α")
+         .replace(/\\beta\b/g, "β")
+         .replace(/\\degree\b/g, "°")
+         .replace(/\\left|\\right/g, "")
+         .replace(/\^\{?2\}?(?![0-9])/g, "²")
+         .replace(/\^\{?3\}?(?![0-9])/g, "³")
+         .replace(/\\\[|\\\]|\\\(|\\\)/g, "");
+    s = s.replace(/\$\$([\s\S]+?)\$\$/g, (_, inner) => `\n@@MATHBLOCK@@${inner.trim()}@@ENDMATH@@\n`);
+    s = s.replace(/\$([^$\n]+?)\$/g, "$1");
+    return s;
+  }
+
+  function renderInlineMd(escapedLine) {
+    let out = escapedLine;
+    out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    out = out.replace(/\[?(\b\d{1,2}:\d{2}(?::\d{2})?\b)\]?/g, (match, ts) => {
       return `<button type="button" class="ts-link" data-seek="${ts}">${ts}</button>`;
     });
+    return out;
+  }
 
-    const lines = safe.split(/\r?\n/);
+  function renderSafeMarkdown(text) {
+    const prepped = formatReadableMath(text);
+    const lines = prepped.split(/\r?\n/);
     let html = "";
-    let inList = false;
+    let listType = "";
+    let inCode = false;
+    let codeBuf = [];
+    let inFinalSection = false;
+
+    const closeList = () => {
+      if (listType) {
+        html += listType === "ol" ? "</ol>" : "</ul>";
+        listType = "";
+      }
+    };
+
     for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (/^[-*]\s+/.test(line)) {
-        if (!inList) {
+      const trimmed = rawLine.trim();
+
+      if (/^```/.test(trimmed)) {
+        closeList();
+        if (!inCode) {
+          inCode = true;
+          codeBuf = [];
+        } else {
+          html += `<pre class="md-pre"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`;
+          inCode = false;
+          codeBuf = [];
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(rawLine);
+        continue;
+      }
+
+      if (trimmed.startsWith("@@MATHBLOCK@@") && trimmed.endsWith("@@ENDMATH@@")) {
+        closeList();
+        const expr = trimmed.slice(13, -11).trim();
+        html += `<div class="md-math-block">${renderInlineMd(escapeHtml(expr))}</div>`;
+        continue;
+      }
+
+      const mHead = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (mHead) {
+        closeList();
+        const headingText = mHead[2].trim();
+        inFinalSection = /final\s*answer|^answer\b/i.test(headingText.replace(/[*`_]/g, ""));
+        const tag = mHead[1].length <= 2 ? "h3" : "h4";
+        html += `<${tag} class="md-h${inFinalSection ? " md-h-final" : ""}">${renderInlineMd(escapeHtml(headingText))}</${tag}>`;
+        continue;
+      }
+
+      if (/^>\s+/.test(trimmed)) {
+        closeList();
+        html += `<blockquote class="md-quote">${renderInlineMd(escapeHtml(trimmed.replace(/^>\s+/, "")))}</blockquote>`;
+        continue;
+      }
+
+      if (/^[-*•]\s+/.test(trimmed)) {
+        if (listType !== "ul") {
+          closeList();
           html += "<ul>";
-          inList = true;
+          listType = "ul";
         }
-        html += `<li>${line.replace(/^[-*]\s+/, "")}</li>`;
+        html += `<li>${renderInlineMd(escapeHtml(trimmed.replace(/^[-*•]\s+/, "")))}</li>`;
+        continue;
+      }
+
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        if (listType !== "ol") {
+          closeList();
+          html += "<ol>";
+          listType = "ol";
+        }
+        html += `<li>${renderInlineMd(escapeHtml(trimmed.replace(/^\d+[.)]\s+/, "")))}</li>`;
+        continue;
+      }
+
+      closeList();
+      if (!trimmed) {
+        inFinalSection = false;
+        continue;
+      }
+
+      const inline = renderInlineMd(escapeHtml(trimmed));
+      if (inFinalSection || /^(?:\*\*)?\s*final\s*answer\s*[:\-]/i.test(trimmed)) {
+        html += `<div class="md-final-answer">${inline}</div>`;
       } else {
-        if (inList) {
-          html += "</ul>";
-          inList = false;
-        }
-        if (line) html += `<p>${line}</p>`;
+        html += `<p>${inline}</p>`;
       }
     }
-    if (inList) html += "</ul>";
-    return html || `<p>${safe}</p>`;
+
+    closeList();
+    if (inCode && codeBuf.length) {
+      html += `<pre class="md-pre"><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`;
+    }
+    return html || `<p>${escapeHtml(text)}</p>`;
   }
 
   // Service Worker & PWA Install
@@ -377,6 +519,7 @@
     browseView.classList.toggle("hidden", tabName !== "browse");
     libraryView.classList.toggle("hidden", tabName !== "library");
     historyView.classList.toggle("hidden", tabName !== "history");
+    solverView.classList.toggle("hidden", tabName !== "solver");
     guardView.classList.toggle("hidden", tabName !== "guard");
     settingsView.classList.toggle("hidden", tabName !== "settings");
     watchView.classList.toggle("hidden", tabName !== "watch");
@@ -703,7 +846,7 @@
     resultCount.textContent = "";
     renderSkeletons(8);
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+      const res = await fetch(`/api/search?web=1&q=${encodeURIComponent(q)}`);
       const data = await res.json();
       renderVideoGrid(data.results || []);
     } catch {
@@ -2203,6 +2346,224 @@
   function stopGuardAutoSync() {
     clearInterval(guard.syncTimer);
   }
+
+  photoQuickBtn.addEventListener("click", () => switchTab("solver"));
+
+  // =========================================================
+  // Ask by Photo (Question Image -> Step-by-Step + YouTube)
+  // =========================================================
+  const solver = {
+    imageData: "",
+    question: "",
+    solution: "",
+    videos: [],
+    doubts: [],
+    busy: false,
+    doubtBusy: false
+  };
+
+  function compressImageFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Image read error"));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error("Invalid image"));
+        img.onload = () => {
+          const maxW = 1280;
+          const scale = img.width > maxW ? maxW / img.width : 1;
+          const w = Math.max(1, Math.round(img.width * scale));
+          const h = Math.max(1, Math.round(img.height * scale));
+          const cv = document.createElement("canvas");
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext("2d");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(cv.toDataURL("image/jpeg", 0.86));
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleSolverImageFile(file) {
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFile(file);
+      solver.imageData = dataUrl;
+      solverPreviewImg.src = dataUrl;
+      solverPreviewWrap.classList.remove("hidden");
+      showToast("Photo ready! Ab Solve dabayein");
+    } catch {
+      showToast("Image load nahi ho payi");
+    }
+  }
+
+  solverCameraInput.addEventListener("change", () => {
+    if (solverCameraInput.files?.[0]) handleSolverImageFile(solverCameraInput.files[0]);
+  });
+  solverFileInput.addEventListener("change", () => {
+    if (solverFileInput.files?.[0]) handleSolverImageFile(solverFileInput.files[0]);
+  });
+
+  document.addEventListener("paste", (e) => {
+    if (state.activeTab !== "solver") return;
+    const item = Array.from(e.clipboardData?.items || []).find((it) => it.type.startsWith("image/"));
+    if (item) {
+      const file = item.getAsFile();
+      if (file) handleSolverImageFile(file);
+    }
+  });
+
+  solverClearImgBtn.addEventListener("click", () => {
+    solver.imageData = "";
+    solverPreviewImg.src = "";
+    solverPreviewWrap.classList.add("hidden");
+    solverCameraInput.value = "";
+    solverFileInput.value = "";
+  });
+
+  solverForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (solver.busy) return;
+    if (!solver.imageData) {
+      showToast("Pehle kisi saval ki photo ya screenshot select karein");
+      return;
+    }
+    solver.busy = true;
+    solverSubmitBtn.disabled = true;
+    solverSubmitBtn.textContent = "Solving...";
+    solverResultsArea.classList.remove("hidden");
+    solverDetectedQ.classList.add("hidden");
+    solverAnswerBody.innerHTML = `<p class="muted-meta">Photo padh kar step-by-step answer aur YouTube videos khoje ja rahe hain...</p>`;
+    solverModelTag.textContent = "";
+    solver.doubts = [];
+    solverDoubtMessages.innerHTML = "";
+    solverVideoGrid.innerHTML = `<p class="muted-meta">Searching YouTube videos...</p>`;
+
+    try {
+      const res = await fetch("/api/solve-image", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageData: solver.imageData,
+          note: solverNoteInput.value.trim(),
+          aiLang: state.settings.aiLang
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || "Solve failed");
+
+      solver.question = data.question || "";
+      solver.solution = data.solution || "";
+      solver.videos = data.videos || [];
+
+      if (solver.question) {
+        solverDetectedQ.classList.remove("hidden");
+        solverDetectedQ.innerHTML = `<strong>Saval:</strong> ${escapeHtml(solver.question)}`;
+      }
+      solverAnswerBody.innerHTML = renderSafeMarkdown(solver.solution);
+      solverModelTag.textContent = data.model ? `Solved with Free AI • ${data.model}` : "";
+      solverYtQueryInput.value = data.youtube_query || solver.question;
+      solverVideoGrid.innerHTML = buildVideoCardsHTML(solver.videos, {
+        emptyMsg: "Is topic par koi YouTube video nahi mila. Upar topic edit karke dubara Search dabayein."
+      });
+    } catch (err) {
+      solverAnswerBody.innerHTML = `<p class="danger-text">${escapeHtml(err.message || "Error solving image")}</p>`;
+      solverVideoGrid.innerHTML = "";
+    } finally {
+      solver.busy = false;
+      solverSubmitBtn.disabled = false;
+      solverSubmitBtn.textContent = "Solve & Find Videos";
+    }
+  });
+
+  solverCopyBtn.addEventListener("click", async () => {
+    const txt = (solver.question ? `Question: ${solver.question}\n\n` : "") + (solver.solution || "");
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast("Answer copied!");
+    } catch {
+      showToast("Copy failed");
+    }
+  });
+
+  solverYtForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = solverYtQueryInput.value.trim();
+    if (!q) return;
+    solverYtReSearchBtn.disabled = true;
+    solverVideoGrid.innerHTML = `<p class="muted-meta">Searching "${escapeHtml(q)}"...</p>`;
+    try {
+      const res = await fetch(`/api/search?web=1&q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      solver.videos = data.results || [];
+      solverVideoGrid.innerHTML = buildVideoCardsHTML(solver.videos, { emptyMsg: "No videos found." });
+    } catch {
+      solverVideoGrid.innerHTML = `<p class="muted-meta">Search failed.</p>`;
+    } finally {
+      solverYtReSearchBtn.disabled = false;
+    }
+  });
+
+  wireCardGridEvents(solverVideoGrid, () => solver.videos);
+
+  solverDoubtForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = solverDoubtInput.value.trim();
+    if (!q || solver.doubtBusy) return;
+    solverDoubtInput.value = "";
+    solver.doubts.push({ role: "user", content: q });
+
+    const renderDoubts = () => {
+      solverDoubtMessages.innerHTML = solver.doubts
+        .map((m) =>
+          m.role === "user"
+            ? `<div class="ai-msg user">${escapeHtml(m.content)}</div>`
+            : `<div class="ai-msg assistant">${renderSafeMarkdown(m.content)}${m.model ? `<span class="ai-model-tag">Free AI • ${escapeHtml(m.model)}</span>` : ""}</div>`
+        )
+        .join("");
+      solverDoubtMessages.scrollTop = solverDoubtMessages.scrollHeight;
+    };
+    renderDoubts();
+
+    solver.doubtBusy = true;
+    solverDoubtSendBtn.disabled = true;
+    solverDoubtSendBtn.textContent = "...";
+    try {
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoId: "__general__",
+          currentTime: 0,
+          aiLang: state.settings.aiLang,
+          aiStyle: state.settings.aiStyle,
+          videoMeta: {
+            title: `Photo Question: ${solver.question}`,
+            channel: "Photo Question Solver",
+            description: `Previous Step-by-Step Solution:\n${solver.solution}`
+          },
+          messages: [
+            { role: "user", content: `Question from image: ${solver.question}\nSolution given:\n${solver.solution}` },
+            ...solver.doubts
+          ]
+        })
+      });
+      const data = await res.json();
+      solver.doubts.push({ role: "assistant", content: data.reply || "Error", model: data.model || "" });
+    } catch {
+      solver.doubts.push({ role: "assistant", content: "Network error aaya hai." });
+    } finally {
+      solver.doubtBusy = false;
+      solverDoubtSendBtn.disabled = false;
+      solverDoubtSendBtn.textContent = "Ask";
+      renderDoubts();
+    }
+  });
 
   // Boot
   window.__STREAMAI_LOADED__ = true;
