@@ -26,6 +26,7 @@ import io
 import ipaddress
 import secrets
 import socket
+import tempfile
 import zipfile
 import asyncio
 import yt_dlp
@@ -451,6 +452,113 @@ def _detect_js_runtimes():
 
 JS_RUNTIMES = _detect_js_runtimes()
 
+_COOKIE_CACHE_LOCK = threading.Lock()
+_RESOLVED_COOKIE_FILE = None
+
+
+def _get_ytdlp_cookiefile():
+    global _RESOLVED_COOKIE_FILE
+    with _COOKIE_CACHE_LOCK:
+        if _RESOLVED_COOKIE_FILE and os.path.isfile(_RESOLVED_COOKIE_FILE):
+            return _RESOLVED_COOKIE_FILE
+        explicit = (os.environ.get("YOUTUBE_COOKIES_FILE") or os.environ.get("YTDLP_COOKIES_FILE") or "").strip()
+        if explicit and os.path.isfile(explicit):
+            _RESOLVED_COOKIE_FILE = explicit
+            return explicit
+        raw_txt = (os.environ.get("YOUTUBE_COOKIES") or os.environ.get("YTDLP_COOKIES") or "").strip()
+        b64_txt = (os.environ.get("YOUTUBE_COOKIES_B64") or os.environ.get("YTDLP_COOKIES_B64") or "").strip()
+        if b64_txt and not raw_txt:
+            try:
+                raw_txt = base64.b64decode(b64_txt).decode("utf-8", "ignore").strip()
+            except Exception:
+                raw_txt = ""
+        if raw_txt:
+            for cand_dir in (tempfile.gettempdir(), BASE_DIR):
+                target = os.path.join(cand_dir, "streamai_yt_cookies.txt")
+                try:
+                    with open(target, "w", encoding="utf-8") as f:
+                        f.write(raw_txt + ("\n" if not raw_txt.endswith("\n") else ""))
+                    try:
+                        os.chmod(target, 0o600)
+                    except OSError:
+                        pass
+                    _RESOLVED_COOKIE_FILE = target
+                    return target
+                except OSError:
+                    continue
+        return None
+
+
+def _ytdlp_base_opts(extra=None):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "force_ipv4": True,
+        "noplaylist": True,
+        "retries": 1,
+        "extractor_retries": 1,
+        "socket_timeout": 10,
+    }
+    cookiefile = _get_ytdlp_cookiefile()
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    proxy = (os.environ.get("YOUTUBE_PROXY") or os.environ.get("YTDLP_PROXY") or "").strip()
+    if proxy:
+        opts["proxy"] = proxy
+    if extra:
+        opts.update(extra)
+    return opts
+
+
+def _fallback_oembed_details(video_id, reason=""):
+    title = "YouTube Video"
+    channel = "YouTube"
+    thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url={quote('https://www.youtube.com/watch?v=' + video_id)}&format=json"
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": USER_AGENT})
+        data = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8", "ignore"))
+        title = data.get("title") or title
+        channel = data.get("author_name") or channel
+        thumb = data.get("thumbnail_url") or thumb
+    except Exception:
+        pass
+    related = []
+    try:
+        related = fetch_related_videos(video_id, fallback_title=title)
+    except Exception:
+        pass
+    return {
+        "id": video_id,
+        "title": title,
+        "channel": channel,
+        "channel_url": "",
+        "duration": 0,
+        "duration_str": "",
+        "views": "",
+        "like_count": None,
+        "upload_date": "",
+        "description": "Direct stream unavailable from cloud IP; playing via Clean Embed.",
+        "thumbnail": thumb,
+        "chapters": [],
+        "has_direct_stream": False,
+        "qualities": [],
+        "download_options": [],
+        "default_quality": "",
+        "stream_quality": "Embed",
+        "stream_map": {},
+        "is_external_url": False,
+        "fallback_embed": True,
+        "fallback_reason": reason[:160] if reason else "",
+        "has_captions": False,
+        "caption_lang": "",
+        "transcript_lines": [],
+        "vtt": "",
+        "related": related,
+        "extras_ready": True,
+    }
+
 
 def _select_quality_streams(info):
     """Build quality map: combined progressive 360p plus H.264/MP4 HD dual-track options."""
@@ -741,59 +849,56 @@ def get_video_details(video_id, force_refresh=False, fast=False):
         url = f"https://www.youtube.com/watch?v={video_id}"
         and_box = {}
         qjs_box = {}
+        last_err = ""
+        has_cookies = bool(_get_ytdlp_cookiefile())
 
-        # Extract fast progressive stream via Android client alone first (avoids bandwidth contention)
-        try:
-            opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "skip_download": True,
-                "force_ipv4": True,
-                "noplaylist": True,
-                "socket_timeout": 10,
-                "extractor_args": {"youtube": {"player_client": ["android"]}},
-            }
-            and_box["info"] = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
-        except Exception as e:
-            and_box["err"] = str(e)
-
-        info = and_box.get("info")
-        last_err = None
-
-        if not info and JS_RUNTIMES:
-            try:
-                opts = {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "skip_download": True,
-                    "force_ipv4": True,
-                    "noplaylist": True,
-                    "socket_timeout": 10,
+        # Multi-client cascade designed for both home/mobile IPs and cloud hosts (Render)
+        attempts = []
+        if has_cookies:
+            attempts.append({
+                "js_runtimes": JS_RUNTIMES,
+                "ignore_no_formats_error": True,
+                "extractor_args": {"youtube": {"player_client": ["web", "mweb", "android"]}},
+            })
+        else:
+            attempts.append({
+                "extractor_args": {"youtube": {"player_client": ["android", "android_vr"]}},
+            })
+            if JS_RUNTIMES:
+                attempts.append({
                     "ignore_no_formats_error": True,
                     "js_runtimes": JS_RUNTIMES,
-                }
-                qjs_box["info"] = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
-                info = qjs_box["info"]
-            except Exception as e:
-                qjs_box["err"] = str(e)
+                    "remote_components": ["ejs:github"],
+                    "extractor_args": {"youtube": {"player_client": ["tv_simply", "tv", "mweb", "web_safari"]}},
+                })
+            attempts.append({
+                "extractor_args": {"youtube": {"player_client": ["ios", "web_embedded"]}},
+            })
 
-        if not info:
+        info = None
+        for idx, extra_opts in enumerate(attempts):
             try:
-                opts = {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "skip_download": True,
-                    "force_ipv4": True,
-                    "noplaylist": True,
-                    "socket_timeout": 10,
-                    "extractor_args": {"youtube": {"player_client": ["ios"]}},
-                }
-                info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
+                res = yt_dlp.YoutubeDL(_ytdlp_base_opts(extra_opts)).extract_info(url, download=False)
+                if res:
+                    test_q, _ = _select_quality_streams(res)
+                    if test_q:
+                        info = res
+                        if "js_runtimes" in extra_opts:
+                            qjs_box["info"] = res
+                        else:
+                            and_box["info"] = res
+                        break
+                    if not info:
+                        info = res
             except Exception as e:
                 last_err = str(e)
 
         if not info:
-            raise RuntimeError(and_box.get("err") or qjs_box.get("err") or last_err or "Failed to load video metadata")
+            # Never crash /api/video on datacenter IP blocks: return clean Embed metadata cleanly
+            fb_data = _fallback_oembed_details(video_id, reason=last_err)
+            with _CACHE_LOCK:
+                _VIDEO_CACHE[video_id] = {"timestamp": time.time() - (VIDEO_TTL - 120), "data": fb_data}
+            return fb_data
 
         qualities, stream_map = _select_quality_streams(info)
 
@@ -846,16 +951,11 @@ def get_video_details(video_id, force_refresh=False, fast=False):
                 # Upgrade HD qualities (720p/1080p) + subtitles + related in background AFTER initial stream started
                 if not qjs_box.get("info") and JS_RUNTIMES:
                     try:
-                        opts_q = {
-                            "quiet": True,
-                            "no_warnings": True,
-                            "skip_download": True,
-                            "force_ipv4": True,
-                            "noplaylist": True,
+                        opts_q = _ytdlp_base_opts({
                             "socket_timeout": 12,
                             "ignore_no_formats_error": True,
                             "js_runtimes": JS_RUNTIMES,
-                        }
+                        })
                         qjs_box["info"] = yt_dlp.YoutubeDL(opts_q).extract_info(url, download=False)
                     except Exception:
                         pass
@@ -2007,16 +2107,33 @@ class StreamAIHandler(BaseHTTPRequestHandler):
         # Clean concise logging
         pass
 
+    def log_error(self, format, *args):
+        pass
+
+    def finish(self):
+        try:
+            super().finish()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def _safe_write_response(self, status, content_type, body, extra_headers=None):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra_headers or []):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            return
+
     def _send_json(self, status, data, set_cookie=None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        hdrs = [("Cache-Control", "no-store")]
         if set_cookie:
-            self.send_header("Set-Cookie", set_cookie)
-        self.end_headers()
-        self.wfile.write(body)
+            hdrs.append(("Set-Cookie", set_cookie))
+        self._safe_write_response(status, "application/json; charset=utf-8", body, hdrs)
 
     def _get_guard_user(self):
         raw_cookie = self.headers.get("Cookie") or ""
@@ -2035,18 +2152,17 @@ class StreamAIHandler(BaseHTTPRequestHandler):
 
     def _send_text(self, status, text, content_type="text/plain; charset=utf-8"):
         body = text.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._safe_write_response(status, content_type, body)
 
     def _serve_static(self, rel_path):
         if rel_path in ("", "/"):
             rel_path = "/index.html"
         safe_path = os.path.normpath(rel_path.lstrip("/"))
         if safe_path.startswith(".."):
-            self.send_error(403)
+            try:
+                self.send_error(403)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
             return
         full_path = os.path.join(PUBLIC_DIR, safe_path)
         if not os.path.isfile(full_path):
@@ -2055,15 +2171,8 @@ class StreamAIHandler(BaseHTTPRequestHandler):
         mime = MIME_TYPES.get(ext, "application/octet-stream")
         with open(full_path, "rb") as f:
             data = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
-        if ext in (".html", ".js", ".css", ".webmanifest") or safe_path == "sw.js":
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        else:
-            self.send_header("Cache-Control", "public, max-age=86400")
-        self.end_headers()
-        self.wfile.write(data)
+        cc = "no-store, no-cache, must-revalidate" if (ext in (".html", ".js", ".css", ".webmanifest") or safe_path == "sw.js") else "public, max-age=86400"
+        self._safe_write_response(200, mime, data, [("Cache-Control", cc)])
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -2100,12 +2209,7 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                 return
             with open(img_path, "rb") as f:
                 data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "private, max-age=3600")
-            self.end_headers()
-            self.wfile.write(data)
+            self._safe_write_response(200, "image/jpeg", data, [("Cache-Control", "private, max-age=3600")])
             return
 
         if path == "/api/download-project":
@@ -2192,12 +2296,7 @@ class StreamAIHandler(BaseHTTPRequestHandler):
             lang = (qs.get("lang", ["auto"])[0] or "auto").strip().lower()
             try:
                 audio_bytes = synthesize_human_voice(txt, lang)
-                self.send_response(200)
-                self.send_header("Content-Type", "audio/mpeg")
-                self.send_header("Content-Length", str(len(audio_bytes)))
-                self.send_header("Cache-Control", "public, max-age=3600")
-                self.end_headers()
-                self.wfile.write(audio_bytes)
+                self._safe_write_response(200, "audio/mpeg", audio_bytes, [("Cache-Control", "public, max-age=3600")])
             except Exception as e:
                 self._send_json(503, {"error": str(e)})
             return
@@ -2261,13 +2360,12 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                     arc = os.path.relpath(fp, BASE_DIR)
                     zf.write(fp, arc)
         data = buf.getvalue()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/zip")
-        self.send_header("Content-Disposition", 'attachment; filename="streamai-pwa.zip"')
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        self._safe_write_response(
+            200,
+            "application/zip",
+            data,
+            [("Content-Disposition", 'attachment; filename="streamai-pwa.zip"'), ("Cache-Control", "no-store")],
+        )
 
     def _proxy_stream(self, video_id, quality="auto", as_download=False):
         try:
@@ -2473,11 +2571,7 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                 txt = (body.get("text") or "").strip()
                 lang = (body.get("lang") or "auto").strip().lower()
                 audio_bytes = synthesize_human_voice(txt, lang)
-                self.send_response(200)
-                self.send_header("Content-Type", "audio/mpeg")
-                self.send_header("Content-Length", str(len(audio_bytes)))
-                self.end_headers()
-                self.wfile.write(audio_bytes)
+                self._safe_write_response(200, "audio/mpeg", audio_bytes)
             except Exception as e:
                 self._send_json(503, {"error": str(e)})
             return
@@ -2528,9 +2622,21 @@ class StreamAIHandler(BaseHTTPRequestHandler):
             })
 
 
+class SafeThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        import sys
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main():
     os.makedirs(PUBLIC_DIR, exist_ok=True)
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), StreamAIHandler)
+    server = SafeThreadingHTTPServer(("0.0.0.0", PORT), StreamAIHandler)
     print(f"StreamAI PWA running at http://localhost:{PORT}", flush=True)
     try:
         server.serve_forever()
