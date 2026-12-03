@@ -1,0 +1,1681 @@
+#!/usr/bin/env python3
+"""
+StreamAI PWA Backend Server
+Zero-API-key YouTube search, ad-free direct stream proxy, captions, and free AI assistant.
+"""
+
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs, quote
+import urllib.request
+import urllib.error
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import base64
+import hashlib
+import hmac
+import html as html_lib
+import http.cookies
+import io
+import ipaddress
+import secrets
+import socket
+import zipfile
+import yt_dlp
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PUBLIC_DIR = os.path.join(BASE_DIR, "public")
+GUARD_DIR = os.path.join(BASE_DIR, "data", "guard")
+GUARD_USERS_DIR = os.path.join(GUARD_DIR, "users")
+GUARD_CAPTURES_DIR = os.path.join(GUARD_DIR, "captures")
+GUARD_SECRET_FILE = os.path.join(GUARD_DIR, ".secret")
+PORT = int(os.environ.get("PORT", "8765"))
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Thread-safe in-memory caches
+_CACHE_LOCK = threading.Lock()
+_GUARD_LOCK = threading.Lock()
+_VIDEO_CACHE = {}       # video_id -> {timestamp, data}
+_URL_INDEX = {}         # u_<hash> -> original public URL
+_SEARCH_CACHE = {}      # query -> {timestamp, results}
+_AI_MODEL_COOLDOWN = {} # model_key -> unix_timestamp_until_ready
+_AI_RR_INDEX = 0
+
+VIDEO_TTL = 1800        # 30 minutes
+SEARCH_TTL = 300        # 5 minutes
+
+# Free, no-API-key AI provider pool (tested & auto-failover, fastest-first)
+DEVTOOLBOX_ENDPOINT = "https://devtoolbox-api.devtoolbox-api.workers.dev/ai/generate"
+POLLINATIONS_ENDPOINT = "https://text.pollinations.ai/openai"
+MLVOCA_ENDPOINT = "https://mlvoca.com/api/generate"
+OVH_ENDPOINT = "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"
+OVH_MODELS = [
+    "Meta-Llama-3_3-70B-Instruct",
+    "Mistral-Small-3.2-24B-Instruct-2506",
+    "gemma-4-26b-a4b",
+    "Qwen3.5-9B",
+    "Qwen3.6-27B",
+]
+
+MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".vtt": "text/vtt; charset=utf-8",
+}
+
+
+def format_ts(seconds):
+    try:
+        s = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return "00:00"
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{sec:02d}"
+    return f"{m:02d}:{sec:02d}"
+
+
+def format_views(count):
+    if count is None:
+        return ""
+    try:
+        n = int(count)
+    except (TypeError, ValueError):
+        return str(count)
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.1f}B views"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M views"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K views"
+    return f"{n} views"
+
+
+def extract_json_object(text, marker):
+    idx = text.find(marker)
+    if idx == -1:
+        return None
+    start = text.find("{", idx)
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_str:
+            escape = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[start : i + 1])
+                    except json.JSONDecodeError:
+                        return None
+    return None
+
+
+def _runs_text(obj):
+    if not obj:
+        return ""
+    if "simpleText" in obj:
+        return obj["simpleText"]
+    if "runs" in obj:
+        return "".join(r.get("text", "") for r in obj["runs"])
+    return ""
+
+
+def _walk_renderers(node, target_key, out):
+    if isinstance(node, dict):
+        if target_key in node and isinstance(node[target_key], dict):
+            out.append(node[target_key])
+        for v in node.values():
+            _walk_renderers(v, target_key, out)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_renderers(item, target_key, out)
+
+
+def _parse_video_renderer(vr):
+    vid = vr.get("videoId")
+    if not vid:
+        return None
+    title = _runs_text(vr.get("title"))
+    if not title:
+        return None
+    channel = _runs_text(vr.get("ownerText")) or _runs_text(vr.get("longBylineText")) or _runs_text(vr.get("shortBylineText"))
+    duration = _runs_text(vr.get("lengthText"))
+    if not duration:
+        # Check badges for LIVE
+        for b in vr.get("badges", []):
+            label = b.get("metadataBadgeRenderer", {}).get("label", "")
+            if "LIVE" in label.upper():
+                duration = "LIVE"
+                break
+    views = _runs_text(vr.get("shortViewCountText")) or _runs_text(vr.get("viewCountText"))
+    published = _runs_text(vr.get("publishedTimeText"))
+
+    thumbs = vr.get("thumbnail", {}).get("thumbnails", [])
+    thumb = thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    if thumb.startswith("//"):
+        thumb = "https:" + thumb
+
+    avatar_thumbs = (
+        vr.get("channelThumbnailSupportedRenderers", {})
+        .get("channelThumbnailWithLinkRenderer", {})
+        .get("thumbnail", {})
+        .get("thumbnails", [])
+    )
+    avatar = avatar_thumbs[-1]["url"] if avatar_thumbs else ""
+
+    return {
+        "id": vid,
+        "title": title,
+        "channel": channel or "YouTube",
+        "duration": duration or "",
+        "views": views or "",
+        "published": published or "",
+        "thumbnail": thumb,
+        "avatar": avatar,
+    }
+
+
+def youtube_search(query, limit=24):
+    cache_key = f"search:{query.strip().lower()}"
+    now = time.time()
+    with _CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached and (now - cached["timestamp"]) < SEARCH_TTL:
+            return cached["results"]
+
+    results = []
+    seen = set()
+    try:
+        url = f"https://www.youtube.com/results?search_query={quote(query)}&sp=EgIQAQ%253D%253D"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+            },
+        )
+        raw_html = urllib.request.urlopen(req, timeout=12).read().decode("utf-8", "ignore")
+        data = extract_json_object(raw_html, "var ytInitialData =") or extract_json_object(raw_html, "ytInitialData =")
+        if data:
+            renderers = []
+            _walk_renderers(data, "videoRenderer", renderers)
+            for vr in renderers:
+                parsed = _parse_video_renderer(vr)
+                if parsed and parsed["id"] not in seen:
+                    seen.add(parsed["id"])
+                    results.append(parsed)
+                    if len(results) >= limit:
+                        break
+    except Exception:
+        pass
+
+    # Fallback to yt-dlp flat search if HTML scrape yielded nothing
+    if not results:
+        try:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "extract_flat": True,
+                "skip_download": True,
+            }
+            info = yt_dlp.YoutubeDL(opts).extract_info(f"ytsearch{limit}:{query}", download=False)
+            for entry in info.get("entries", []):
+                vid = entry.get("id")
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                dur = format_ts(entry.get("duration")) if entry.get("duration") else ""
+                results.append(
+                    {
+                        "id": vid,
+                        "title": entry.get("title") or "Untitled Video",
+                        "channel": entry.get("channel") or entry.get("uploader") or "YouTube",
+                        "duration": dur,
+                        "views": format_views(entry.get("view_count")),
+                        "published": "",
+                        "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                        "avatar": "",
+                    }
+                )
+        except Exception:
+            pass
+
+    if results:
+        with _CACHE_LOCK:
+            _SEARCH_CACHE[cache_key] = {"timestamp": now, "results": results}
+    return results
+
+
+def fetch_related_videos(video_id, fallback_title="", limit=14):
+    results = []
+    seen = {video_id}
+    try:
+        req = urllib.request.Request(
+            f"https://www.youtube.com/watch?v={quote(video_id)}",
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        raw_html = urllib.request.urlopen(req, timeout=10).read().decode("utf-8", "ignore")
+        data = extract_json_object(raw_html, "var ytInitialData =") or extract_json_object(raw_html, "ytInitialData =")
+        if data:
+            renderers = []
+            _walk_renderers(data, "compactVideoRenderer", renderers)
+            if not renderers:
+                _walk_renderers(data, "lockupViewModel", renderers)
+            for cr in renderers:
+                vid = cr.get("videoId")
+                if not vid or vid in seen:
+                    continue
+                title = _runs_text(cr.get("title"))
+                if not title:
+                    continue
+                seen.add(vid)
+                channel = _runs_text(cr.get("longBylineText")) or _runs_text(cr.get("shortBylineText")) or "YouTube"
+                duration = _runs_text(cr.get("lengthText"))
+                views = _runs_text(cr.get("shortViewCountText")) or _runs_text(cr.get("viewCountText"))
+                published = _runs_text(cr.get("publishedTimeText"))
+                thumbs = cr.get("thumbnail", {}).get("thumbnails", [])
+                thumb = thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                results.append(
+                    {
+                        "id": vid,
+                        "title": title,
+                        "channel": channel,
+                        "duration": duration,
+                        "views": views,
+                        "published": published,
+                        "thumbnail": thumb,
+                        "avatar": "",
+                    }
+                )
+                if len(results) >= limit:
+                    break
+    except Exception:
+        pass
+
+    if len(results) < 4 and fallback_title:
+        extra = youtube_search(fallback_title, limit=limit)
+        for item in extra:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                results.append(item)
+                if len(results) >= limit:
+                    break
+    return results
+
+
+def _fetch_subtitles(info):
+    subs = info.get("subtitles") or {}
+    auto_subs = info.get("automatic_captions") or {}
+    combined_sources = []
+    # Prefer human subtitles first, then auto-captions
+    for src in (subs, auto_subs):
+        if not src:
+            continue
+        for pref in ("en", "en-US", "en-GB", "hi", "hi-IN"):
+            if pref in src:
+                combined_sources.append((pref, src[pref]))
+        for lang, tracks in src.items():
+            if lang not in ("en", "en-US", "en-GB", "hi", "hi-IN"):
+                combined_sources.append((lang, tracks))
+
+    transcript_lines = []
+    vtt_text = ""
+    chosen_lang = ""
+
+    for lang, tracks in combined_sources:
+        json3_track = next((t for t in tracks if t.get("ext") == "json3" and t.get("url")), None)
+        vtt_track = next((t for t in tracks if t.get("ext") == "vtt" and t.get("url")), None)
+        if not json3_track and not vtt_track:
+            continue
+
+        if json3_track:
+            try:
+                raw = urllib.request.urlopen(json3_track["url"], timeout=8).read().decode("utf-8", "ignore")
+                data = json.loads(raw)
+                vtt_parts = ["WEBVTT\n"]
+                for ev in data.get("events", []):
+                    segs = ev.get("segs")
+                    if not segs:
+                        continue
+                    text = "".join(s.get("utf8", "") for s in segs).replace("\n", " ").strip()
+                    text = html_lib.unescape(re.sub(r"\s+", " ", text))
+                    if not text or text == "[Music]":
+                        continue
+                    start_ms = ev.get("tStartMs", 0)
+                    dur_ms = ev.get("dDurationMs", 3000)
+                    start_s = start_ms / 1000.0
+                    end_s = (start_ms + max(dur_ms, 1000)) / 1000.0
+                    transcript_lines.append((start_s, text))
+                    vtt_parts.append(f"\n{_vtt_time(start_s)} --> {_vtt_time(end_s)}\n{text}\n")
+                if transcript_lines:
+                    vtt_text = "".join(vtt_parts)
+                    chosen_lang = lang
+                    break
+            except Exception:
+                pass
+
+        if vtt_track and not vtt_text:
+            try:
+                vtt_text = urllib.request.urlopen(vtt_track["url"], timeout=8).read().decode("utf-8", "ignore")
+                chosen_lang = lang
+                # Parse rough transcript lines from VTT
+                cur_sec = 0.0
+                for line in vtt_text.splitlines():
+                    m = re.match(r"(\d+:)?(\d+):(\d+)\.\d+\s+-->", line.strip())
+                    if m:
+                        h = int(m.group(1)[:-1]) if m.group(1) else 0
+                        cur_sec = h * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+                    elif line.strip() and not line.startswith("WEBVTT") and "-->" not in line and not line.strip().isdigit():
+                        clean = re.sub(r"<[^>]+>", "", line).strip()
+                        if clean:
+                            transcript_lines.append((cur_sec, clean))
+                if transcript_lines or vtt_text:
+                    break
+            except Exception:
+                pass
+
+    # Deduplicate consecutive identical caption lines (common in auto-captions)
+    deduped = []
+    last_txt = ""
+    for sec, txt in transcript_lines:
+        if txt != last_txt:
+            deduped.append((sec, txt))
+            last_txt = txt
+
+    return {
+        "lang": chosen_lang,
+        "lines": deduped,
+        "vtt": vtt_text,
+    }
+
+
+def _vtt_time(seconds):
+    ms = int(round((seconds % 1) * 1000))
+    total = int(seconds)
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+def _detect_js_runtimes():
+    runtimes = {}
+    qjs = shutil.which("qjs") or ("/data/data/com.termux/files/usr/bin/qjs" if os.path.exists("/data/data/com.termux/files/usr/bin/qjs") else None)
+    if qjs:
+        runtimes["quickjs"] = {"path": qjs}
+    node = shutil.which("node")
+    if node:
+        runtimes["node"] = {"path": node}
+    deno = shutil.which("deno")
+    if deno:
+        runtimes["deno"] = {"path": deno}
+    return runtimes
+
+
+JS_RUNTIMES = _detect_js_runtimes()
+
+
+def _select_quality_streams(info):
+    """Build quality map: combined progressive 360p plus H.264/MP4 HD dual-track options."""
+    formats = [f for f in info.get("formats", []) if f.get("url") and f.get("protocol", "").startswith("http")]
+
+    # Combined progressive formats (video + audio in one stream)
+    combined = [
+        f for f in formats
+        if f.get("vcodec") != "none" and f.get("acodec") != "none"
+    ]
+    combined.sort(key=lambda f: (1 if f.get("ext") == "mp4" else 0, f.get("height") or 0, f.get("tbr") or 0))
+
+    # Best M4A audio stream for dual-track HD playback
+    audio_only = [
+        f for f in formats
+        if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
+    ]
+    audio_only.sort(key=lambda f: (1 if f.get("ext") == "m4a" else 0, 1 if "mp4a" in (f.get("acodec") or "") else 0, f.get("abr") or 0))
+    best_audio = audio_only[-1] if audio_only else None
+
+    stream_map = {}
+    qualities = []
+
+    if combined:
+        seen_comb_h = {}
+        for f in combined:
+            h_val = str(f.get("height") or 360)
+            seen_comb_h[h_val] = f
+        for h_val, f in seen_comb_h.items():
+            ext = f.get("ext") or "mp4"
+            stream_map[h_val] = {
+                "url": f["url"],
+                "headers": f.get("http_headers", {}),
+                "mime": "video/mp4" if ext == "mp4" else ("video/webm" if ext == "webm" else "application/octet-stream"),
+                "ext": ext,
+            }
+            qualities.append({"label": f"{h_val}p" + (" HD" if int(h_val) >= 720 else ""), "value": h_val, "dual": False})
+        best_c = combined[-1]
+        stream_map["auto"] = stream_map[str(best_c.get("height") or 360)]
+    elif info.get("url") and str(info.get("url")).startswith("http"):
+        ext = info.get("ext") or "mp4"
+        stream_map["360"] = {
+            "url": info["url"],
+            "headers": info.get("http_headers", {}),
+            "mime": "video/mp4" if ext == "mp4" else "video/webm",
+            "ext": ext,
+        }
+        stream_map["auto"] = stream_map["360"]
+        qualities.append({"label": "Direct", "value": "360", "dual": False})
+
+    if best_audio:
+        a_ext = best_audio.get("ext") or "m4a"
+        stream_map["audio"] = {
+            "url": best_audio["url"],
+            "headers": best_audio.get("http_headers", {}),
+            "mime": "audio/mp4" if a_ext == "m4a" else "audio/webm",
+            "ext": a_ext,
+        }
+
+        # Pick best H.264 MP4 video-only format per resolution
+        video_only = [
+            f for f in formats
+            if f.get("vcodec") not in (None, "none") and f.get("acodec") in (None, "none")
+            and f.get("height") in (144, 240, 360, 480, 720, 1080)
+        ]
+        by_height = {}
+        for f in video_only:
+            h = f.get("height")
+            score = (
+                1 if f.get("ext") == "mp4" else 0,
+                1 if "avc1" in (f.get("vcodec") or "") else 0,
+                f.get("fps") or 30,
+                f.get("tbr") or 0,
+            )
+            if h not in by_height or score > by_height[h][0]:
+                by_height[h] = (score, f)
+
+        for h in sorted(by_height.keys(), reverse=True):
+            h_str = str(h)
+            if h_str in stream_map:
+                continue
+            fmt = by_height[h][1]
+            v_ext = fmt.get("ext") or "mp4"
+            stream_map[h_str] = {
+                "url": fmt["url"],
+                "headers": fmt.get("http_headers", {}),
+                "mime": "video/mp4" if v_ext == "mp4" else "video/webm",
+                "ext": v_ext,
+            }
+            qualities.append({"label": f"{h}p" + (" HD" if h >= 720 else ""), "value": h_str, "dual": True})
+
+    # Sort qualities descending by resolution (1080p -> 720p -> 480p -> 360p -> 240p -> 144p)
+    qualities.sort(key=lambda q: int(q["value"]) if q["value"].isdigit() else 0, reverse=True)
+    if "auto" not in stream_map and qualities:
+        pref = next((q["value"] for q in qualities if q["value"] == "360"), qualities[0]["value"])
+        stream_map["auto"] = stream_map[pref]
+    return qualities, stream_map
+
+
+def _build_download_options(qualities, stream_map):
+    opts = []
+    for q in qualities:
+        entry = stream_map.get(q["value"]) or {}
+        ext = entry.get("ext", "mp4")
+        if not q.get("dual"):
+            opts.append({
+                "q": q["value"],
+                "label": f"{q['label']} (Video + Audio • {ext.upper()})",
+                "ext": ext,
+                "hasAudio": True,
+            })
+        else:
+            opts.append({
+                "q": q["value"],
+                "label": f"{q['label']} (Video Only • No Audio)",
+                "ext": ext,
+                "hasAudio": False,
+            })
+    if "audio" in stream_map:
+        a_ext = stream_map["audio"].get("ext", "m4a")
+        opts.append({
+            "q": "audio",
+            "label": f"Audio Only ({a_ext.upper()})",
+            "ext": a_ext,
+            "hasAudio": True,
+        })
+    return opts
+
+
+_INFLIGHT_LOCKS = {}
+
+
+def _get_video_lock(video_id):
+    with _CACHE_LOCK:
+        lk = _INFLIGHT_LOCKS.get(video_id)
+        if lk is None:
+            lk = threading.Lock()
+            _INFLIGHT_LOCKS[video_id] = lk
+        return lk
+
+
+def get_video_details(video_id, force_refresh=False):
+    if video_id.startswith("u_"):
+        with _CACHE_LOCK:
+            orig_url = _URL_INDEX.get(video_id)
+        if orig_url:
+            return open_video_url(orig_url, force_refresh=force_refresh)
+        with _CACHE_LOCK:
+            cached = _VIDEO_CACHE.get(video_id)
+            if cached:
+                return cached["data"]
+        raise RuntimeError("External URL session expired. Please paste the video URL again.")
+
+    now = time.time()
+    if not force_refresh:
+        with _CACHE_LOCK:
+            cached = _VIDEO_CACHE.get(video_id)
+            if cached and (now - cached["timestamp"]) < VIDEO_TTL:
+                return cached["data"]
+
+    with _get_video_lock(video_id):
+        now = time.time()
+        if not force_refresh:
+            with _CACHE_LOCK:
+                cached = _VIDEO_CACHE.get(video_id)
+                if cached and (now - cached["timestamp"]) < VIDEO_TTL:
+                    return cached["data"]
+
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        info = None
+        last_err = None
+
+        # Run qjs multi-quality extraction + android combined-360 extraction in parallel
+        qjs_box = {}
+        and_box = {}
+
+        def _t_qjs():
+            if not JS_RUNTIMES:
+                return
+            try:
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "ignore_no_formats_error": True,
+                    "js_runtimes": JS_RUNTIMES,
+                }
+                qjs_box["info"] = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
+            except Exception as e:
+                qjs_box["err"] = str(e)
+
+        def _t_android():
+            try:
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "extractor_args": {"youtube": {"player_client": ["android"]}},
+                }
+                and_box["info"] = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
+            except Exception as e:
+                and_box["err"] = str(e)
+
+        tq = threading.Thread(target=_t_qjs, daemon=True)
+        ta = threading.Thread(target=_t_android, daemon=True)
+        tq.start()
+        ta.start()
+        tq.join(timeout=18)
+        ta.join(timeout=12)
+
+        qjs_info = qjs_box.get("info")
+        and_info = and_box.get("info")
+        info = qjs_info or and_info
+
+        if not info:
+            try:
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "extractor_args": {"youtube": {"player_client": ["ios"]}},
+                }
+                info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
+            except Exception as e:
+                last_err = str(e)
+
+        if not info:
+            raise RuntimeError(qjs_box.get("err") or and_box.get("err") or last_err or "Failed to load video metadata")
+
+        qualities, stream_map = _select_quality_streams(info)
+
+        # Merge android single-file combined 360p stream if qjs returned 360p only as dual-track
+        if and_info and info is not and_info:
+            and_q, and_map = _select_quality_streams(and_info)
+            for aq in and_q:
+                if not aq["dual"] and aq["value"] in and_map:
+                    val = aq["value"]
+                    stream_map[val] = and_map[val]
+                    stream_map["auto"] = and_map[val]
+                    qualities = [q for q in qualities if q["value"] != val]
+                    qualities.append(aq)
+            qualities.sort(key=lambda q: int(q["value"]), reverse=True)
+
+        default_q = next(
+            (q["value"] for q in qualities if not q["dual"]),
+            next((q["value"] for q in qualities if q["value"] == "360"), qualities[0]["value"] if qualities else ""),
+        )
+
+        title = info.get("title") or "YouTube Video"
+        sub_box = {}
+        rel_box = {}
+
+        def _t_subs():
+            sub_box["val"] = _fetch_subtitles(info)
+
+        def _t_rel():
+            rel_box["val"] = fetch_related_videos(video_id, fallback_title=title)
+
+        t1 = threading.Thread(target=_t_subs, daemon=True)
+        t2 = threading.Thread(target=_t_rel, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=12)
+        t2.join(timeout=12)
+
+        sub_data = sub_box.get("val") or {"lang": "", "lines": [], "vtt": ""}
+        related = rel_box.get("val") or []
+        chapters = [
+            {"title": c.get("title", ""), "start": int(c.get("start_time", 0)), "time_str": format_ts(c.get("start_time", 0))}
+            for c in (info.get("chapters") or [])
+        ]
+
+        data = {
+            "id": video_id,
+            "title": title,
+            "channel": info.get("channel") or info.get("uploader") or "YouTube",
+            "channel_url": info.get("channel_url") or "",
+            "duration": info.get("duration") or 0,
+            "duration_str": format_ts(info.get("duration") or 0),
+            "views": format_views(info.get("view_count")),
+            "like_count": info.get("like_count"),
+            "upload_date": info.get("upload_date") or "",
+            "description": info.get("description") or "",
+            "thumbnail": info.get("thumbnail") or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            "chapters": chapters,
+            "has_direct_stream": bool(qualities),
+            "qualities": qualities,
+            "download_options": _build_download_options(qualities, stream_map),
+            "default_quality": default_q,
+            "stream_quality": f"{default_q}p" if default_q else "Embed",
+            "stream_map": stream_map,
+            "is_external_url": False,
+            "has_captions": bool(sub_data["lines"] or sub_data["vtt"]),
+            "caption_lang": sub_data["lang"],
+            "transcript_lines": sub_data["lines"],
+            "vtt": sub_data["vtt"],
+            "related": related,
+        }
+
+        with _CACHE_LOCK:
+            _VIDEO_CACHE[video_id] = {"timestamp": time.time(), "data": data}
+        return data
+
+
+def _validate_public_url(raw_url):
+    u = (raw_url or "").strip()
+    if not u:
+        raise ValueError("Missing video URL")
+    if not u.startswith(("http://", "https://")):
+        raise ValueError("URL must start with http:// or https://")
+    parsed = urlparse(u)
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Invalid URL hostname")
+    if host.lower() in ("localhost", "ip6-localhost"):
+        raise ValueError("Localhost URLs are not allowed")
+    try:
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+                raise ValueError("Private network URLs are not allowed")
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError("Could not resolve URL hostname")
+    return u
+
+
+def _extract_youtube_id(raw_url):
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    if host in ("youtu.be", "www.youtu.be"):
+        seg = parsed.path.strip("/").split("/")[0]
+        if re.match(r"^[A-Za-z0-9_-]{6,20}$", seg):
+            return seg
+    if "youtube.com" in host or "youtube-nocookie.com" in host:
+        qs = parse_qs(parsed.query)
+        v = (qs.get("v", [""])[0] or "").strip()
+        if re.match(r"^[A-Za-z0-9_-]{6,20}$", v):
+            return v
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+            if re.match(r"^[A-Za-z0-9_-]{6,20}$", parts[1]):
+                return parts[1]
+    return None
+
+
+def open_video_url(raw_url, force_refresh=False):
+    clean_url = _validate_public_url(raw_url)
+    yt_id = _extract_youtube_id(clean_url)
+    if yt_id:
+        return get_video_details(yt_id, force_refresh=force_refresh)
+
+    vid = "u_" + hashlib.sha1(clean_url.encode("utf-8")).hexdigest()[:12]
+    with _CACHE_LOCK:
+        _URL_INDEX[vid] = clean_url
+        if not force_refresh:
+            cached = _VIDEO_CACHE.get(vid)
+            if cached and (time.time() - cached["timestamp"]) < VIDEO_TTL:
+                return cached["data"]
+
+    with _get_video_lock(vid):
+        if not force_refresh:
+            with _CACHE_LOCK:
+                cached = _VIDEO_CACHE.get(vid)
+                if cached and (time.time() - cached["timestamp"]) < VIDEO_TTL:
+                    return cached["data"]
+
+        # Direct media link shortcut (.mp4 / .webm / .m4v / .mov or Content-Type: video/*)
+        path_lower = urlparse(clean_url).path.lower()
+        is_direct_file = path_lower.endswith((".mp4", ".webm", ".m4v", ".mov"))
+        direct_ct = ""
+        if not is_direct_file:
+            try:
+                head_req = urllib.request.Request(clean_url, method="HEAD", headers={"User-Agent": USER_AGENT})
+                head_resp = urllib.request.urlopen(head_req, timeout=6)
+                direct_ct = (head_resp.headers.get("Content-Type") or "").lower()
+                if direct_ct.startswith("video/"):
+                    is_direct_file = True
+            except Exception:
+                pass
+
+        if is_direct_file:
+            ext = "webm" if ("webm" in path_lower or "webm" in direct_ct) else "mp4"
+            fname = os.path.basename(urlparse(clean_url).path) or "Direct Video"
+            stream_map = {
+                "360": {"url": clean_url, "headers": {"User-Agent": USER_AGENT}, "mime": f"video/{ext}", "ext": ext},
+                "auto": {"url": clean_url, "headers": {"User-Agent": USER_AGENT}, "mime": f"video/{ext}", "ext": ext},
+            }
+            qualities = [{"label": "Direct", "value": "360", "dual": False}]
+            data = {
+                "id": vid,
+                "title": fname,
+                "channel": urlparse(clean_url).hostname or "Web Video",
+                "channel_url": "",
+                "duration": 0,
+                "duration_str": "",
+                "views": "",
+                "description": f"Direct video stream from {clean_url}",
+                "thumbnail": "",
+                "chapters": [],
+                "has_direct_stream": True,
+                "qualities": qualities,
+                "download_options": _build_download_options(qualities, stream_map),
+                "default_quality": "360",
+                "stream_quality": "Direct",
+                "stream_map": stream_map,
+                "is_external_url": True,
+                "source_url": clean_url,
+                "has_captions": False,
+                "caption_lang": "",
+                "transcript_lines": [],
+                "vtt": "",
+                "related": [],
+            }
+            with _CACHE_LOCK:
+                _VIDEO_CACHE[vid] = {"timestamp": time.time(), "data": data}
+            return data
+
+        # Generic yt-dlp extraction for Instagram, X, Facebook, Vimeo, Reddit, etc.
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "ignore_no_formats_error": True,
+        }
+        if JS_RUNTIMES:
+            opts["js_runtimes"] = JS_RUNTIMES
+
+        info = yt_dlp.YoutubeDL(opts).extract_info(clean_url, download=False)
+        if not info:
+            raise RuntimeError("Could not extract video from this URL")
+        if "entries" in info and info["entries"]:
+            info = next((e for e in info["entries"] if e), info)
+
+        qualities, stream_map = _select_quality_streams(info)
+        if not qualities:
+            raise RuntimeError("No playable HTTP video stream found at this URL")
+
+        default_q = next((q["value"] for q in qualities if not q["dual"]), qualities[0]["value"])
+        sub_data = _fetch_subtitles(info)
+        data = {
+            "id": vid,
+            "title": info.get("title") or urlparse(clean_url).hostname or "Web Video",
+            "channel": info.get("uploader") or info.get("channel") or urlparse(clean_url).hostname or "Web",
+            "channel_url": info.get("uploader_url") or "",
+            "duration": info.get("duration") or 0,
+            "duration_str": format_ts(info.get("duration") or 0),
+            "views": format_views(info.get("view_count")),
+            "description": info.get("description") or f"Source: {clean_url}",
+            "thumbnail": info.get("thumbnail") or "",
+            "chapters": [],
+            "has_direct_stream": True,
+            "qualities": qualities,
+            "download_options": _build_download_options(qualities, stream_map),
+            "default_quality": default_q,
+            "stream_quality": f"{default_q}p" if default_q.isdigit() else default_q,
+            "stream_map": stream_map,
+            "is_external_url": True,
+            "source_url": clean_url,
+            "has_captions": bool(sub_data["lines"] or sub_data["vtt"]),
+            "caption_lang": sub_data["lang"],
+            "transcript_lines": sub_data["lines"],
+            "vtt": sub_data["vtt"],
+            "related": [],
+        }
+        with _CACHE_LOCK:
+            _VIDEO_CACHE[vid] = {"timestamp": time.time(), "data": data}
+        return data
+
+
+def _build_ai_context(video_data, current_time=0):
+    if not video_data:
+        return "General AI mode (no specific video selected). Answer any general question helpfully."
+
+    lines = [
+        f"Title: {video_data.get('title', '')}",
+        f"Channel: {video_data.get('channel', '')}",
+        f"Duration: {video_data.get('duration_str', '')}",
+        f"Current Playback Position: {format_ts(current_time)}",
+    ]
+
+    chapters = video_data.get("chapters") or []
+    if chapters:
+        ch_str = ", ".join(f"[{c['time_str']}] {c['title']}" for c in chapters[:18])
+        lines.append(f"Chapters: {ch_str}")
+
+    desc = (video_data.get("description") or "").strip()
+    if desc:
+        lines.append(f"Description:\n{desc[:700]}")
+
+    t_lines = video_data.get("transcript_lines") or []
+    if t_lines:
+        formatted = [f"[{format_ts(sec)}] {txt}" for sec, txt in t_lines]
+        full_text = "\n".join(formatted)
+        if len(full_text) <= 3600:
+            lines.append(f"Video Transcript:\n{full_text}")
+        else:
+            near_idx = 0
+            for idx, (sec, _) in enumerate(t_lines):
+                if sec >= current_time:
+                    near_idx = idx
+                    break
+            intro = "\n".join(formatted[:15])
+            win_start = max(15, near_idx - 18)
+            win_end = min(len(formatted), near_idx + 28)
+            window = "\n".join(formatted[win_start:win_end])
+            lines.append(
+                f"Video Transcript (Intro + around {format_ts(current_time)}):\n"
+                f"{intro}\n...\n{window[:2800]}"
+            )
+    else:
+        lines.append("Video Transcript: (Not available; answer using title, description, and your knowledge.)")
+
+    return "\n\n".join(lines)
+
+
+def _format_flat_prompt(system_prompt, clean_history):
+    parts = [f"System Instructions:\n{system_prompt}\n"]
+    if len(clean_history) > 1:
+        parts.append("Recent Conversation:")
+        for m in clean_history[:-1][-4:]:
+            who = "User" if m["role"] == "user" else "Assistant"
+            parts.append(f"{who}: {m['content'][:500]}")
+        parts.append("")
+    last_q = clean_history[-1]["content"] if clean_history else "Hello"
+    parts.append(f"User Question: {last_q}\nAssistant:")
+    return "\n".join(parts)
+
+
+def _call_devtoolbox(system_prompt, clean_history):
+    prompt = _format_flat_prompt(system_prompt, clean_history)
+    payload = {"prompt": prompt[:5500]}
+    req = urllib.request.Request(
+        DEVTOOLBOX_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    resp = urllib.request.urlopen(req, timeout=9)
+    body = json.loads(resp.read().decode("utf-8", "ignore"))
+    content = (body.get("response") or "").strip()
+    if not content:
+        raise ValueError("Empty content from DevToolBox")
+    return content, body.get("model") or "llama-3.2-3b"
+
+
+def _call_ovh(model, messages):
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": 550,
+        "temperature": 0.6,
+    }
+    req = urllib.request.Request(
+        OVH_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    resp = urllib.request.urlopen(req, timeout=7)
+    body = json.loads(resp.read().decode("utf-8", "ignore"))
+    msg = body["choices"][0]["message"]
+    content = (msg.get("content") or "").strip()
+    if not content:
+        raise ValueError("Empty content from OVH")
+    return content
+
+
+def _call_pollinations(messages):
+    payload = {
+        "model": "openai",
+        "messages": messages,
+        "private": True,
+    }
+    req = urllib.request.Request(
+        POLLINATIONS_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    resp = urllib.request.urlopen(req, timeout=11)
+    body = json.loads(resp.read().decode("utf-8", "ignore"))
+    content = (body["choices"][0]["message"].get("content") or "").strip()
+    if not content:
+        raise ValueError("Empty content from Pollinations")
+    return content
+
+
+def _call_mlvoca(system_prompt, clean_history):
+    prompt = _format_flat_prompt(system_prompt, clean_history)
+    payload = {"model": "tinyllama", "prompt": prompt[:3000], "stream": False}
+    req = urllib.request.Request(
+        MLVOCA_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+    )
+    resp = urllib.request.urlopen(req, timeout=9)
+    body = json.loads(resp.read().decode("utf-8", "ignore"))
+    content = (body.get("response") or "").strip()
+    if not content:
+        raise ValueError("Empty content from mlvoca")
+    return content
+
+
+def _local_transcript_fallback(user_question, video_data, current_time):
+    if not video_data:
+        return "Abhi free cloud AI servers busy hain aur koi video select nahi hai. Thodi der baad dubara try karein!"
+
+    title = video_data.get("title", "this video")
+    t_lines = video_data.get("transcript_lines") or []
+    q_words = {w.lower() for w in re.findall(r"\w{3,}", user_question)}
+
+    if t_lines:
+        scored = []
+        for sec, txt in t_lines:
+            words = {w.lower() for w in re.findall(r"\w{3,}", txt)}
+            overlap = len(q_words & words)
+            if overlap > 0:
+                scored.append((overlap, sec, txt))
+        scored.sort(reverse=True)
+        if scored:
+            snippets = "\n".join(f"- [{format_ts(s)}] {t}" for _, s, t in scored[:5])
+            return f"Video **{title}** ke transcript se relevant hisse:\n{snippets}"
+
+        near = [f"[{format_ts(s)}] {t}" for s, t in t_lines if abs(s - current_time) <= 45][:6]
+        if not near:
+            near = [f"[{format_ts(s)}] {t}" for s, t in t_lines[:6]]
+        return f"**{title}** ke transcript ke key lines:\n" + "\n".join(f"- {x}" for x in near)
+
+    desc = (video_data.get("description") or "").strip()[:450]
+    return f"**{title}** ({video_data.get('channel', '')})\n\n{desc or 'Cloud AI abhi busy hai, kuch seconds baad dubara poochein.'}"
+
+
+def ask_ai_assistant(video_id, current_time, chat_history, video_meta_hint=None, ai_lang="auto", ai_style="concise"):
+    global _AI_RR_INDEX
+    video_data = None
+    if video_id and video_id != "__general__":
+        with _CACHE_LOCK:
+            cached = _VIDEO_CACHE.get(video_id)
+            if cached:
+                video_data = cached["data"]
+        if not video_data and video_meta_hint:
+            video_data = video_meta_hint
+
+    lang_rule = {
+        "hinglish": "Always reply in natural Hinglish (Hindi written in English script).",
+        "hindi": "Always reply in clear Hindi (Devanagari script).",
+        "english": "Always reply in clear English.",
+    }.get(ai_lang, "Reply in the same language/style as the user (Hindi, Hinglish, or English).")
+
+    style_rule = (
+        "Give a thorough, well-structured answer with bullet points."
+        if ai_style == "detailed"
+        else "Keep the answer concise, fast to read, and structured with short bullet points."
+    )
+
+    context_block = _build_ai_context(video_data, current_time)
+    system_prompt = (
+        "You are StreamAI Assistant, an intelligent AI built into the StreamAI app. "
+        "Answer questions about the current video (using metadata/transcript below) OR any general topic.\n"
+        "Guidelines:\n"
+        f"- {lang_rule}\n"
+        f"- {style_rule}\n"
+        "- When referring to video moments, include clickable timestamps like [01:25].\n\n"
+        f"--- CONTEXT ---\n{context_block}"
+    )
+
+    clean_history = []
+    for m in (chat_history or [])[-8:]:
+        role = m.get("role")
+        content = (m.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            clean_history.append({"role": role, "content": content[:1500]})
+
+    messages = [{"role": "system", "content": system_prompt}] + clean_history
+    now = time.time()
+
+    # 1. Fastest reliable free endpoint: DevToolBox Cloudflare Workers AI (~1-2.5s)
+    with _CACHE_LOCK:
+        dtb_ready = _AI_MODEL_COOLDOWN.get("devtoolbox", 0)
+    if now >= dtb_ready:
+        try:
+            reply, mdl = _call_devtoolbox(system_prompt, clean_history)
+            return {"reply": reply, "model": mdl, "provider": "free-cloud"}
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503):
+                with _CACHE_LOCK:
+                    _AI_MODEL_COOLDOWN["devtoolbox"] = time.time() + 25
+        except Exception:
+            pass
+
+    # 2. Pollinations free endpoint
+    with _CACHE_LOCK:
+        poll_ready = _AI_MODEL_COOLDOWN.get("pollinations", 0)
+    if now >= poll_ready:
+        try:
+            reply = _call_pollinations(messages)
+            return {"reply": reply, "model": "pollinations", "provider": "free-cloud"}
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503, 402):
+                with _CACHE_LOCK:
+                    _AI_MODEL_COOLDOWN["pollinations"] = time.time() + 30
+        except Exception:
+            pass
+
+    # 3. OVHcloud free anonymous pool (skip globally for 60s if IP rate-limited)
+    with _CACHE_LOCK:
+        ovh_ready = _AI_MODEL_COOLDOWN.get("ovh_global", 0)
+        start_idx = _AI_RR_INDEX
+        _AI_RR_INDEX = (_AI_RR_INDEX + 1) % len(OVH_MODELS)
+    if now >= ovh_ready:
+        ordered_models = OVH_MODELS[start_idx:] + OVH_MODELS[:start_idx]
+        for model in ordered_models[:3]:
+            try:
+                reply = _call_ovh(model, messages)
+                return {"reply": reply, "model": model, "provider": "free-cloud"}
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    with _CACHE_LOCK:
+                        _AI_MODEL_COOLDOWN["ovh_global"] = time.time() + 60
+                    break
+                continue
+            except Exception:
+                continue
+
+    # 4. Mlvoca free Ollama endpoint
+    try:
+        reply = _call_mlvoca(system_prompt, clean_history)
+        return {"reply": reply, "model": "mlvoca", "provider": "free-cloud"}
+    except Exception:
+        pass
+
+    last_q = clean_history[-1]["content"] if clean_history else ""
+    return {
+        "reply": _local_transcript_fallback(last_q, video_data, current_time),
+        "model": "local-transcript",
+        "provider": "offline-fallback",
+    }
+
+
+def _guard_secret():
+    os.makedirs(GUARD_DIR, exist_ok=True)
+    if os.path.isfile(GUARD_SECRET_FILE):
+        with open(GUARD_SECRET_FILE, "rb") as f:
+            raw = f.read().strip()
+            if len(raw) >= 32:
+                return raw
+    sec = secrets.token_hex(32).encode("utf-8")
+    with open(GUARD_SECRET_FILE, "wb") as f:
+        f.write(sec)
+    return sec
+
+
+def _guard_sign(username):
+    payload = base64.urlsafe_b64encode(username.encode("utf-8")).decode("ascii")
+    sig = hmac.new(_guard_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _guard_verify(token):
+    if not token or "." not in token:
+        return None
+    try:
+        payload, sig = token.split(".", 1)
+        expected = hmac.new(_guard_secret(), payload.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        uname = base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8")
+        if re.match(r"^[a-z0-9_.-]{3,32}$", uname):
+            return uname
+    except Exception:
+        return None
+    return None
+
+
+def _hash_password(password, salt_hex=None):
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    return salt.hex(), dk.hex()
+
+
+def _guard_user_file(username):
+    return os.path.join(GUARD_USERS_DIR, f"{username}.json")
+
+
+def _guard_user_cap_dir(username):
+    return os.path.join(GUARD_CAPTURES_DIR, username)
+
+
+def _guard_load_index(username):
+    idx_path = os.path.join(_guard_user_cap_dir(username), "index.json")
+    if os.path.isfile(idx_path):
+        try:
+            with open(idx_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except Exception:
+            return []
+    return []
+
+
+def _guard_save_index(username, items):
+    cdir = _guard_user_cap_dir(username)
+    os.makedirs(cdir, exist_ok=True)
+    idx_path = os.path.join(cdir, "index.json")
+    with open(idx_path, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=2)
+
+
+class StreamAIHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        # Clean concise logging
+        pass
+
+    def _send_json(self, status, data, set_cookie=None):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if set_cookie:
+            self.send_header("Set-Cookie", set_cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _get_guard_user(self):
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return None
+        c = http.cookies.SimpleCookie()
+        try:
+            c.load(raw_cookie)
+        except Exception:
+            return None
+        m = c.get("guard_session")
+        uname = _guard_verify(m.value) if m else None
+        if uname and os.path.isfile(_guard_user_file(uname)):
+            return uname
+        return None
+
+    def _send_text(self, status, text, content_type="text/plain; charset=utf-8"):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_static(self, rel_path):
+        if rel_path in ("", "/"):
+            rel_path = "/index.html"
+        safe_path = os.path.normpath(rel_path.lstrip("/"))
+        if safe_path.startswith(".."):
+            self.send_error(403)
+            return
+        full_path = os.path.join(PUBLIC_DIR, safe_path)
+        if not os.path.isfile(full_path):
+            full_path = os.path.join(PUBLIC_DIR, "index.html")
+        ext = os.path.splitext(full_path)[1].lower()
+        mime = MIME_TYPES.get(ext, "application/octet-stream")
+        with open(full_path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        if ext in (".html", ".js", ".css", ".webmanifest") or safe_path == "sw.js":
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        else:
+            self.send_header("Cache-Control", "public, max-age=86400")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/api/health":
+            return self._send_json(200, {"ok": True, "service": "StreamAI"})
+
+        if path == "/api/guard/session":
+            uname = self._get_guard_user()
+            return self._send_json(200, {"username": uname})
+
+        if path == "/api/guard/captures":
+            uname = self._get_guard_user()
+            if not uname:
+                return self._send_json(401, {"error": "Please sign in to Guard Cam first"})
+            with _GUARD_LOCK:
+                items = _guard_load_index(uname)
+            return self._send_json(200, {"username": uname, "captures": items})
+
+        if path == "/api/guard/image":
+            uname = self._get_guard_user()
+            if not uname:
+                self.send_error(401, "Unauthorized")
+                return
+            cid = (qs.get("id", [""])[0] or "").strip()
+            if not re.match(r"^[A-Za-z0-9_-]{8,50}$", cid):
+                self.send_error(400, "Invalid image id")
+                return
+            img_path = os.path.join(_guard_user_cap_dir(uname), f"{cid}.jpg")
+            if not os.path.isfile(img_path):
+                self.send_error(404, "Image not found")
+                return
+            with open(img_path, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/download-project":
+            return self._serve_project_zip()
+
+        if path == "/api/search":
+            q = (qs.get("q", [""])[0] or "").strip()
+            if not q:
+                return self._send_json(400, {"error": "Missing query"})
+            results = youtube_search(q)
+            return self._send_json(200, {"query": q, "results": results})
+
+        if path == "/api/trending":
+            cat = (qs.get("cat", ["trending"])[0] or "trending").strip().lower()
+            query_map = {
+                "trending": "trending videos today India",
+                "music": "top trending music songs official video",
+                "tech": "latest technology review gadget",
+                "coding": "programming coding tutorial projects",
+                "gaming": "gaming walkthrough highlights",
+                "hindi": "hindi knowledge documentary podcast",
+                "podcasts": "best podcast interview clips",
+                "science": "science space physics explained",
+            }
+            q = query_map.get(cat, cat)
+            results = youtube_search(q)
+            return self._send_json(200, {"category": cat, "results": results})
+
+        if path == "/api/video":
+            vid = (qs.get("id", [""])[0] or "").strip()
+            if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                return self._send_json(400, {"error": "Invalid video id"})
+            try:
+                details = get_video_details(vid)
+                public_payload = {
+                    k: v
+                    for k, v in details.items()
+                    if k not in ("stream_map", "vtt", "transcript_lines")
+                }
+                public_payload["transcript_count"] = len(details.get("transcript_lines", []))
+                return self._send_json(200, public_payload)
+            except Exception as e:
+                return self._send_json(500, {"error": str(e)})
+
+        if path == "/api/captions":
+            vid = (qs.get("id", [""])[0] or "").strip()
+            if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                return self._send_text(400, "Invalid video id")
+            try:
+                details = get_video_details(vid)
+                vtt = details.get("vtt") or "WEBVTT\n"
+                return self._send_text(200, vtt, "text/vtt; charset=utf-8")
+            except Exception:
+                return self._send_text(200, "WEBVTT\n", "text/vtt; charset=utf-8")
+
+        if path == "/api/open-url":
+            raw_url = (qs.get("url", [""])[0] or "").strip()
+            try:
+                details = open_video_url(raw_url)
+                public_payload = {
+                    k: v
+                    for k, v in details.items()
+                    if k not in ("stream_map", "vtt", "transcript_lines")
+                }
+                public_payload["transcript_count"] = len(details.get("transcript_lines", []))
+                return self._send_json(200, public_payload)
+            except ValueError as e:
+                return self._send_json(400, {"error": str(e)})
+            except Exception as e:
+                return self._send_json(500, {"error": str(e)})
+
+        if path == "/api/stream":
+            vid = (qs.get("id", [""])[0] or "").strip()
+            q = (qs.get("q", ["auto"])[0] or "auto").strip()
+            if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                self.send_error(400, "Invalid video id")
+                return
+            return self._proxy_stream(vid, q)
+
+        if path == "/api/download":
+            vid = (qs.get("id", [""])[0] or "").strip()
+            q = (qs.get("q", ["auto"])[0] or "auto").strip()
+            if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                self.send_error(400, "Invalid video id")
+                return
+            return self._proxy_stream(vid, q, as_download=True)
+
+        return self._serve_static(path)
+
+    def _serve_project_zip(self):
+        buf = io.BytesIO()
+        include_root = ("server.py", "requirements.txt", "Dockerfile", ".dockerignore", "render.yaml", "DEPLOY.md", "start.sh")
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for fname in include_root:
+                fp = os.path.join(BASE_DIR, fname)
+                if os.path.isfile(fp):
+                    zf.write(fp, fname)
+            for root, _, files in os.walk(PUBLIC_DIR):
+                for fname in files:
+                    fp = os.path.join(root, fname)
+                    arc = os.path.relpath(fp, BASE_DIR)
+                    zf.write(fp, arc)
+        data = buf.getvalue()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", 'attachment; filename="streamai-pwa.zip"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _proxy_stream(self, video_id, quality="auto", as_download=False):
+        range_header = self.headers.get("Range")
+        for attempt in range(2):
+            try:
+                details = get_video_details(video_id, force_refresh=(attempt == 1))
+                smap = details.get("stream_map") or {}
+                entry = smap.get(quality) or smap.get("auto")
+                if not entry or not entry.get("url"):
+                    self.send_error(404, "Direct stream unavailable")
+                    return
+                stream_url = entry["url"]
+                headers = dict(entry.get("headers") or {})
+                headers.setdefault("User-Agent", USER_AGENT)
+                if range_header:
+                    headers["Range"] = range_header
+                req = urllib.request.Request(stream_url, headers=headers)
+                upstream = urllib.request.urlopen(req, timeout=25)
+                try:
+                    self.send_response(upstream.status)
+                    ct = upstream.headers.get("Content-Type") or entry.get("mime") or "video/mp4"
+                    self.send_header("Content-Type", "application/octet-stream" if as_download else ct)
+                    self.send_header("Accept-Ranges", "bytes")
+                    if as_download:
+                        safe_title = re.sub(r"[^A-Za-z0-9._ -]+", "", details.get("title") or "video").strip()[:50] or "video"
+                        ext = entry.get("ext") or ("m4a" if quality == "audio" else "mp4")
+                        suffix = "audio" if quality == "audio" else f"{quality}p"
+                        self.send_header("Content-Disposition", f'attachment; filename="{safe_title}_{suffix}.{ext}"')
+                    if upstream.headers.get("Content-Length"):
+                        self.send_header("Content-Length", upstream.headers.get("Content-Length"))
+                    if upstream.headers.get("Content-Range"):
+                        self.send_header("Content-Range", upstream.headers.get("Content-Range"))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+
+                    while True:
+                        chunk = upstream.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                finally:
+                    upstream.close()
+                return
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 410) and attempt == 0:
+                    continue
+                self.send_error(e.code, str(e.reason))
+                return
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as e:
+                if attempt == 0:
+                    continue
+                try:
+                    self.send_error(502, str(e))
+                except Exception:
+                    pass
+                return
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(min(length, 4_500_000))
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except Exception:
+            return self._send_json(400, {"error": "Invalid JSON body"})
+
+        if path == "/api/guard/register":
+            uname = (body.get("username") or "").strip().lower()
+            pwd = body.get("password") or ""
+            if not re.match(r"^[a-z0-9_.-]{3,32}$", uname):
+                return self._send_json(400, {"error": "Username 3-32 chars (a-z, 0-9, ., _, -) hona chahiye"})
+            if len(pwd) < 4:
+                return self._send_json(400, {"error": "Password kam se kam 4 characters ka rakhein"})
+            os.makedirs(GUARD_USERS_DIR, exist_ok=True)
+            uf = _guard_user_file(uname)
+            with _GUARD_LOCK:
+                if os.path.isfile(uf):
+                    return self._send_json(409, {"error": "Ye username pehle se bana hai, Login karein"})
+                salt_hex, hash_hex = _hash_password(pwd)
+                with open(uf, "w", encoding="utf-8") as f:
+                    json.dump({"username": uname, "salt": salt_hex, "hash": hash_hex, "createdAt": int(time.time() * 1000)}, f)
+                os.makedirs(_guard_user_cap_dir(uname), exist_ok=True)
+            cookie = f"guard_session={_guard_sign(uname)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+            return self._send_json(200, {"username": uname}, set_cookie=cookie)
+
+        if path == "/api/guard/login":
+            uname = (body.get("username") or "").strip().lower()
+            pwd = body.get("password") or ""
+            uf = _guard_user_file(uname)
+            if not re.match(r"^[a-z0-9_.-]{3,32}$", uname) or not os.path.isfile(uf):
+                return self._send_json(401, {"error": "Invalid username ya password"})
+            with _GUARD_LOCK:
+                with open(uf, "r", encoding="utf-8") as f:
+                    rec = json.load(f)
+            _, check_hex = _hash_password(pwd, rec.get("salt"))
+            if not hmac.compare_digest(check_hex, rec.get("hash", "")):
+                return self._send_json(401, {"error": "Invalid username ya password"})
+            cookie = f"guard_session={_guard_sign(uname)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
+            return self._send_json(200, {"username": uname}, set_cookie=cookie)
+
+        if path == "/api/guard/logout":
+            cookie = "guard_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            return self._send_json(200, {"ok": True}, set_cookie=cookie)
+
+        if path == "/api/guard/upload":
+            uname = self._get_guard_user()
+            if not uname:
+                return self._send_json(401, {"error": "Not signed in"})
+            img_b64 = body.get("imageData") or ""
+            m = re.match(r"^data:image/(?:jpeg|jpg|png|webp);base64,(.+)$", img_b64, re.S)
+            if not m:
+                return self._send_json(400, {"error": "Invalid image data"})
+            try:
+                img_bytes = base64.b64decode(m.group(1))
+            except Exception:
+                return self._send_json(400, {"error": "Corrupt base64 image"})
+            if len(img_bytes) > 3_500_000:
+                return self._send_json(413, {"error": "Image too large"})
+
+            cap_id = f"cap_{int(time.time() * 1000)}_{secrets.token_hex(4)}"
+            cdir = _guard_user_cap_dir(uname)
+            with _GUARD_LOCK:
+                os.makedirs(cdir, exist_ok=True)
+                with open(os.path.join(cdir, f"{cap_id}.jpg"), "wb") as f:
+                    f.write(img_bytes)
+                items = _guard_load_index(uname)
+                entry = {
+                    "id": cap_id,
+                    "ts": int(time.time() * 1000),
+                    "confidence": int(body.get("confidence") or 0),
+                    "camera": str(body.get("camera") or "camera")[:20],
+                    "detector": str(body.get("detector") or "AI")[:30],
+                }
+                items.insert(0, entry)
+                # Keep newest 200 images per account
+                for old in items[200:]:
+                    old_fp = os.path.join(cdir, f"{old['id']}.jpg")
+                    if os.path.isfile(old_fp):
+                        try:
+                            os.remove(old_fp)
+                        except OSError:
+                            pass
+                items = items[:200]
+                _guard_save_index(uname, items)
+            return self._send_json(200, {"ok": True, "capture": entry})
+
+        if path == "/api/guard/delete":
+            uname = self._get_guard_user()
+            if not uname:
+                return self._send_json(401, {"error": "Not signed in"})
+            cid = (body.get("id") or "").strip()
+            clear_all = bool(body.get("all"))
+            cdir = _guard_user_cap_dir(uname)
+            with _GUARD_LOCK:
+                items = _guard_load_index(uname)
+                if clear_all:
+                    for it in items:
+                        fp = os.path.join(cdir, f"{it['id']}.jpg")
+                        if os.path.isfile(fp):
+                            try:
+                                os.remove(fp)
+                            except OSError:
+                                pass
+                    _guard_save_index(uname, [])
+                elif cid:
+                    items = [it for it in items if it.get("id") != cid]
+                    fp = os.path.join(cdir, f"{cid}.jpg")
+                    if os.path.isfile(fp):
+                        try:
+                            os.remove(fp)
+                        except OSError:
+                            pass
+                    _guard_save_index(uname, items)
+            return self._send_json(200, {"ok": True})
+
+        if path != "/api/ai":
+            self.send_error(404)
+            return
+
+        try:
+            video_id = (body.get("videoId") or "").strip()
+            current_time = body.get("currentTime") or 0
+            messages = body.get("messages") or []
+            video_meta_hint = body.get("videoMeta")
+            ai_lang = (body.get("aiLang") or "auto").strip().lower()
+            ai_style = (body.get("aiStyle") or "concise").strip().lower()
+            result = ask_ai_assistant(video_id, current_time, messages, video_meta_hint, ai_lang, ai_style)
+            return self._send_json(200, result)
+        except Exception as e:
+            return self._send_json(200, {
+                "reply": f"AI response process karte waqt temporary issue aaya ({e}). Kripya dubara try karein.",
+                "model": "error-recovery",
+                "provider": "local",
+            })
+
+
+def main():
+    os.makedirs(PUBLIC_DIR, exist_ok=True)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), StreamAIHandler)
+    print(f"StreamAI PWA running at http://localhost:{PORT}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
