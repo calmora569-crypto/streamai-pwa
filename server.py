@@ -6,9 +6,11 @@ Zero-API-key YouTube search, ad-free direct stream proxy, captions, and free AI 
 
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlparse, parse_qs, quote, unquote
+from urllib.parse import urlparse, parse_qs, quote, unquote, urljoin
 import urllib.request
 import urllib.error
+import http.client
+import queue
 import json
 import os
 import re
@@ -574,6 +576,89 @@ def _build_download_options(qualities, stream_map):
 
 
 _INFLIGHT_LOCKS = {}
+_EXTRA_EVENTS = {}
+_PREFETCH_INFLIGHT = set()
+_PREFETCH_POOL = ThreadPoolExecutor(max_workers=2)
+_CONN_POOL_LOCK = threading.Lock()
+_CONN_POOL = {}  # (scheme, host, port) -> [(conn, last_used), ...]
+
+
+def _acquire_upstream_conn(scheme, host, port, timeout=18):
+    key = (scheme, host, port)
+    now = time.time()
+    with _CONN_POOL_LOCK:
+        bucket = _CONN_POOL.get(key)
+        while bucket:
+            conn, ts = bucket.pop()
+            if (now - ts) < 45 and getattr(conn, "sock", None) is not None:
+                conn.timeout = timeout
+                return conn
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _release_upstream_conn(scheme, host, port, conn, reusable=True):
+    if not conn:
+        return
+    if not reusable or getattr(conn, "sock", None) is None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    key = (scheme, host, port)
+    with _CONN_POOL_LOCK:
+        bucket = _CONN_POOL.setdefault(key, [])
+        if len(bucket) < 8:
+            bucket.append((conn, time.time()))
+            return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _open_keepalive_stream(stream_url, req_headers, timeout=18):
+    cur_url = stream_url
+    for _ in range(4):
+        parsed = urlparse(cur_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path_q = parsed.path or "/"
+        if parsed.query:
+            path_q += "?" + parsed.query
+
+        send_hdrs = {k: v for k, v in (req_headers or {}).items()}
+        send_hdrs["Connection"] = "keep-alive"
+
+        for retry in range(2):
+            conn = _acquire_upstream_conn(scheme, host, port, timeout=timeout)
+            try:
+                conn.request("GET", path_q, headers=send_hdrs)
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.getheader("Location")
+                    resp.read()
+                    _release_upstream_conn(scheme, host, port, conn, reusable=(resp.getheader("Connection", "").lower() != "close"))
+                    if not loc:
+                        raise urllib.error.HTTPError(cur_url, resp.status, resp.reason, resp.headers, None)
+                    cur_url = urljoin(cur_url, loc)
+                    break
+                return conn, resp, (scheme, host, port)
+            except (http.client.HTTPException, OSError, TimeoutError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if retry == 1:
+                    raise
+    raise RuntimeError("Too many stream redirects")
 
 
 def _get_video_lock(video_id):
@@ -585,7 +670,31 @@ def _get_video_lock(video_id):
         return lk
 
 
-def get_video_details(video_id, force_refresh=False):
+def _schedule_prefetch(video_ids):
+    for vid in (video_ids or [])[:3]:
+        if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+            continue
+        with _CACHE_LOCK:
+            cached = _VIDEO_CACHE.get(vid)
+            if cached and (time.time() - cached["timestamp"]) < VIDEO_TTL:
+                continue
+            if vid in _PREFETCH_INFLIGHT:
+                continue
+            _PREFETCH_INFLIGHT.add(vid)
+
+        def _worker(target_id):
+            try:
+                get_video_details(target_id, fast=True)
+            except Exception:
+                pass
+            finally:
+                with _CACHE_LOCK:
+                    _PREFETCH_INFLIGHT.discard(target_id)
+
+        _PREFETCH_POOL.submit(_worker, vid)
+
+
+def get_video_details(video_id, force_refresh=False, fast=False):
     if video_id.startswith("u_"):
         with _CACHE_LOCK:
             orig_url = _URL_INDEX.get(video_id)
@@ -602,7 +711,19 @@ def get_video_details(video_id, force_refresh=False):
         with _CACHE_LOCK:
             cached = _VIDEO_CACHE.get(video_id)
             if cached and (now - cached["timestamp"]) < VIDEO_TTL:
-                return cached["data"]
+                data = cached["data"]
+                ev = _EXTRA_EVENTS.get(video_id)
+            else:
+                data = None
+                ev = None
+        if data is not None:
+            if not fast and not data.get("extras_ready") and ev is not None:
+                ev.wait(timeout=10)
+                with _CACHE_LOCK:
+                    c2 = _VIDEO_CACHE.get(video_id)
+                    if c2:
+                        return c2["data"]
+            return data
 
     with _get_video_lock(video_id):
         now = time.time()
@@ -613,50 +734,43 @@ def get_video_details(video_id, force_refresh=False):
                     return cached["data"]
 
         url = f"https://www.youtube.com/watch?v={video_id}"
-        info = None
+        and_box = {}
+        qjs_box = {}
+
+        # Extract fast progressive stream via Android client alone first (avoids bandwidth contention)
+        try:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "force_ipv4": True,
+                "noplaylist": True,
+                "socket_timeout": 10,
+                "extractor_args": {"youtube": {"player_client": ["android"]}},
+            }
+            and_box["info"] = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
+        except Exception as e:
+            and_box["err"] = str(e)
+
+        info = and_box.get("info")
         last_err = None
 
-        # Run qjs multi-quality extraction + android combined-360 extraction in parallel
-        qjs_box = {}
-        and_box = {}
-
-        def _t_qjs():
-            if not JS_RUNTIMES:
-                return
+        if not info and JS_RUNTIMES:
             try:
                 opts = {
                     "quiet": True,
                     "no_warnings": True,
                     "skip_download": True,
+                    "force_ipv4": True,
+                    "noplaylist": True,
+                    "socket_timeout": 10,
                     "ignore_no_formats_error": True,
                     "js_runtimes": JS_RUNTIMES,
                 }
                 qjs_box["info"] = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
+                info = qjs_box["info"]
             except Exception as e:
                 qjs_box["err"] = str(e)
-
-        def _t_android():
-            try:
-                opts = {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "skip_download": True,
-                    "extractor_args": {"youtube": {"player_client": ["android"]}},
-                }
-                and_box["info"] = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
-            except Exception as e:
-                and_box["err"] = str(e)
-
-        tq = threading.Thread(target=_t_qjs, daemon=True)
-        ta = threading.Thread(target=_t_android, daemon=True)
-        tq.start()
-        ta.start()
-        tq.join(timeout=18)
-        ta.join(timeout=12)
-
-        qjs_info = qjs_box.get("info")
-        and_info = and_box.get("info")
-        info = qjs_info or and_info
 
         if not info:
             try:
@@ -664,6 +778,9 @@ def get_video_details(video_id, force_refresh=False):
                     "quiet": True,
                     "no_warnings": True,
                     "skip_download": True,
+                    "force_ipv4": True,
+                    "noplaylist": True,
+                    "socket_timeout": 10,
                     "extractor_args": {"youtube": {"player_client": ["ios"]}},
                 }
                 info = yt_dlp.YoutubeDL(opts).extract_info(url, download=False)
@@ -671,21 +788,9 @@ def get_video_details(video_id, force_refresh=False):
                 last_err = str(e)
 
         if not info:
-            raise RuntimeError(qjs_box.get("err") or and_box.get("err") or last_err or "Failed to load video metadata")
+            raise RuntimeError(and_box.get("err") or qjs_box.get("err") or last_err or "Failed to load video metadata")
 
         qualities, stream_map = _select_quality_streams(info)
-
-        # Merge android single-file combined 360p stream if qjs returned 360p only as dual-track
-        if and_info and info is not and_info:
-            and_q, and_map = _select_quality_streams(and_info)
-            for aq in and_q:
-                if not aq["dual"] and aq["value"] in and_map:
-                    val = aq["value"]
-                    stream_map[val] = and_map[val]
-                    stream_map["auto"] = and_map[val]
-                    qualities = [q for q in qualities if q["value"] != val]
-                    qualities.append(aq)
-            qualities.sort(key=lambda q: int(q["value"]), reverse=True)
 
         default_q = next(
             (q["value"] for q in qualities if not q["dual"]),
@@ -693,24 +798,6 @@ def get_video_details(video_id, force_refresh=False):
         )
 
         title = info.get("title") or "YouTube Video"
-        sub_box = {}
-        rel_box = {}
-
-        def _t_subs():
-            sub_box["val"] = _fetch_subtitles(info)
-
-        def _t_rel():
-            rel_box["val"] = fetch_related_videos(video_id, fallback_title=title)
-
-        t1 = threading.Thread(target=_t_subs, daemon=True)
-        t2 = threading.Thread(target=_t_rel, daemon=True)
-        t1.start()
-        t2.start()
-        t1.join(timeout=12)
-        t2.join(timeout=12)
-
-        sub_data = sub_box.get("val") or {"lang": "", "lines": [], "vtt": ""}
-        related = rel_box.get("val") or []
         chapters = [
             {"title": c.get("title", ""), "start": int(c.get("start_time", 0)), "time_str": format_ts(c.get("start_time", 0))}
             for c in (info.get("chapters") or [])
@@ -736,15 +823,110 @@ def get_video_details(video_id, force_refresh=False):
             "stream_quality": f"{default_q}p" if default_q else "Embed",
             "stream_map": stream_map,
             "is_external_url": False,
-            "has_captions": bool(sub_data["lines"] or sub_data["vtt"]),
-            "caption_lang": sub_data["lang"],
-            "transcript_lines": sub_data["lines"],
-            "vtt": sub_data["vtt"],
-            "related": related,
+            "has_captions": False,
+            "caption_lang": "",
+            "transcript_lines": [],
+            "vtt": "",
+            "related": [],
+            "extras_ready": False,
         }
 
+        extras_ev = threading.Event()
         with _CACHE_LOCK:
             _VIDEO_CACHE[video_id] = {"timestamp": time.time(), "data": data}
+            _EXTRA_EVENTS[video_id] = extras_ev
+
+        def _populate_extras():
+            try:
+                # Upgrade HD qualities (720p/1080p) + subtitles + related in background AFTER initial stream started
+                if not qjs_box.get("info") and JS_RUNTIMES:
+                    try:
+                        opts_q = {
+                            "quiet": True,
+                            "no_warnings": True,
+                            "skip_download": True,
+                            "force_ipv4": True,
+                            "noplaylist": True,
+                            "socket_timeout": 12,
+                            "ignore_no_formats_error": True,
+                            "js_runtimes": JS_RUNTIMES,
+                        }
+                        qjs_box["info"] = yt_dlp.YoutubeDL(opts_q).extract_info(url, download=False)
+                    except Exception:
+                        pass
+                full_info = qjs_box.get("info") or info
+                sub_box = {}
+                rel_box = {}
+
+                def _t_subs():
+                    sub_box["val"] = _fetch_subtitles(full_info)
+
+                def _t_rel():
+                    rel_box["val"] = fetch_related_videos(video_id, fallback_title=full_info.get("title") or title)
+
+                ts1 = threading.Thread(target=_t_subs, daemon=True)
+                tr2 = threading.Thread(target=_t_rel, daemon=True)
+                ts1.start()
+                tr2.start()
+                ts1.join(timeout=10)
+                tr2.join(timeout=10)
+
+                sub_data = sub_box.get("val") or {"lang": "", "lines": [], "vtt": ""}
+                related = rel_box.get("val") or []
+
+                new_q, new_map = qualities, stream_map
+                if qjs_box.get("info") and qjs_box.get("info") is not info:
+                    hq, hmap = _select_quality_streams(qjs_box["info"])
+                    # Keep android combined 360p stream for instant playback
+                    for qitem in qualities:
+                        if not qitem.get("dual") and qitem["value"] in stream_map:
+                            val = qitem["value"]
+                            hmap[val] = stream_map[val]
+                            hmap["auto"] = stream_map[val]
+                            hq = [x for x in hq if x["value"] != val]
+                            hq.append(qitem)
+                    hq.sort(key=lambda q: int(q["value"]) if q["value"].isdigit() else 0, reverse=True)
+                    new_q, new_map = hq, hmap
+
+                full_chapters = [
+                    {"title": c.get("title", ""), "start": int(c.get("start_time", 0)), "time_str": format_ts(c.get("start_time", 0))}
+                    for c in (full_info.get("chapters") or [])
+                ] or chapters
+
+                with _CACHE_LOCK:
+                    cur = _VIDEO_CACHE.get(video_id, {}).get("data")
+                    if cur:
+                        cur["qualities"] = new_q
+                        cur["stream_map"] = new_map
+                        cur["has_direct_stream"] = bool(new_q)
+                        cur["download_options"] = _build_download_options(new_q, new_map)
+                        cur["chapters"] = full_chapters
+                        if full_info.get("description") and len(full_info.get("description", "")) > len(cur.get("description", "")):
+                            cur["description"] = full_info.get("description", "")
+                        cur["has_captions"] = bool(sub_data["lines"] or sub_data["vtt"])
+                        cur["caption_lang"] = sub_data["lang"]
+                        cur["transcript_lines"] = sub_data["lines"]
+                        cur["vtt"] = sub_data["vtt"]
+                        cur["related"] = related
+                        cur["extras_ready"] = True
+            except Exception:
+                with _CACHE_LOCK:
+                    cur = _VIDEO_CACHE.get(video_id, {}).get("data")
+                    if cur:
+                        cur["extras_ready"] = True
+            finally:
+                extras_ev.set()
+
+        ext_thread = threading.Thread(target=_populate_extras, daemon=True)
+        ext_thread.start()
+
+        if not fast:
+            extras_ev.wait(timeout=10)
+            with _CACHE_LOCK:
+                c_final = _VIDEO_CACHE.get(video_id)
+                if c_final:
+                    return c_final["data"]
+
         return data
 
 
@@ -1718,12 +1900,19 @@ class StreamAIHandler(BaseHTTPRequestHandler):
             results = youtube_search(q)
             return self._send_json(200, {"category": cat, "results": results})
 
+        if path == "/api/prefetch":
+            raw_ids = (qs.get("ids", [""])[0] or qs.get("id", [""])[0] or "").strip()
+            vids = [v.strip() for v in raw_ids.split(",") if v.strip()]
+            _schedule_prefetch(vids)
+            return self._send_json(200, {"ok": True, "queued": len(vids[:3])})
+
         if path == "/api/video":
             vid = (qs.get("id", [""])[0] or "").strip()
+            fast_mode = qs.get("fast", ["0"])[0] == "1"
             if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
                 return self._send_json(400, {"error": "Invalid video id"})
             try:
-                details = get_video_details(vid)
+                details = get_video_details(vid, fast=fast_mode)
                 public_payload = {
                     k: v
                     for k, v in details.items()
@@ -1733,6 +1922,30 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, public_payload)
             except Exception as e:
                 return self._send_json(500, {"error": str(e)})
+
+        if path == "/api/video-extras":
+            vid = (qs.get("id", [""])[0] or "").strip()
+            if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+                return self._send_json(400, {"error": "Invalid video id"})
+            with _CACHE_LOCK:
+                ev = _EXTRA_EVENTS.get(vid)
+                cached = _VIDEO_CACHE.get(vid)
+            if ev and cached and not cached["data"].get("extras_ready"):
+                ev.wait(timeout=3.5)
+            details = get_video_details(vid, fast=True)
+            return self._send_json(200, {
+                "id": vid,
+                "qualities": details.get("qualities") or [],
+                "download_options": details.get("download_options") or [],
+                "default_quality": details.get("default_quality") or "360",
+                "chapters": details.get("chapters") or [],
+                "has_captions": bool(details.get("has_captions")),
+                "caption_lang": details.get("caption_lang") or "",
+                "transcript_count": len(details.get("transcript_lines", [])),
+                "related": details.get("related") or [],
+                "description": details.get("description") or "",
+                "extras_ready": bool(details.get("extras_ready")),
+            })
 
         if path == "/api/captions":
             vid = (qs.get("id", [""])[0] or "").strip()
@@ -1802,10 +2015,18 @@ class StreamAIHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _proxy_stream(self, video_id, quality="auto", as_download=False):
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         range_header = self.headers.get("Range")
         for attempt in range(2):
+            conn = None
+            pool_key = None
+            completed = False
+            upstream = None
             try:
-                details = get_video_details(video_id, force_refresh=(attempt == 1))
+                details = get_video_details(video_id, force_refresh=(attempt == 1), fast=True)
                 smap = details.get("stream_map") or {}
                 entry = smap.get(quality) or smap.get("auto")
                 if not entry or not entry.get("url"):
@@ -1816,41 +2037,55 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                 headers.setdefault("User-Agent", USER_AGENT)
                 if range_header:
                     headers["Range"] = range_header
-                req = urllib.request.Request(stream_url, headers=headers)
-                upstream = urllib.request.urlopen(req, timeout=25)
-                try:
-                    self.send_response(upstream.status)
-                    ct = upstream.headers.get("Content-Type") or entry.get("mime") or "video/mp4"
-                    self.send_header("Content-Type", "application/octet-stream" if as_download else ct)
-                    self.send_header("Accept-Ranges", "bytes")
-                    if as_download:
-                        safe_title = re.sub(r"[^A-Za-z0-9._ -]+", "", details.get("title") or "video").strip()[:50] or "video"
-                        ext = entry.get("ext") or ("m4a" if quality == "audio" else "mp4")
-                        suffix = "audio" if quality == "audio" else f"{quality}p"
-                        self.send_header("Content-Disposition", f'attachment; filename="{safe_title}_{suffix}.{ext}"')
-                    if upstream.headers.get("Content-Length"):
-                        self.send_header("Content-Length", upstream.headers.get("Content-Length"))
-                    if upstream.headers.get("Content-Range"):
-                        self.send_header("Content-Range", upstream.headers.get("Content-Range"))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
+                conn, upstream, pool_key = _open_keepalive_stream(stream_url, headers, timeout=22)
 
-                    while True:
-                        chunk = upstream.read(65536)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                finally:
-                    upstream.close()
-                return
-            except urllib.error.HTTPError as e:
-                if e.code in (403, 410) and attempt == 0:
-                    continue
-                self.send_error(e.code, str(e.reason))
+                if upstream.status >= 400:
+                    code = upstream.status
+                    reason = upstream.reason
+                    upstream.read()
+                    _release_upstream_conn(*pool_key, conn, reusable=False)
+                    conn = None
+                    if code in (403, 410) and attempt == 0:
+                        continue
+                    self.send_error(code, str(reason))
+                    return
+
+                self.send_response(upstream.status)
+                ct = upstream.getheader("Content-Type") or entry.get("mime") or "video/mp4"
+                self.send_header("Content-Type", "application/octet-stream" if as_download else ct)
+                self.send_header("Accept-Ranges", "bytes")
+                if as_download:
+                    safe_title = re.sub(r"[^A-Za-z0-9._ -]+", "", details.get("title") or "video").strip()[:50] or "video"
+                    ext = entry.get("ext") or ("m4a" if quality == "audio" else "mp4")
+                    suffix = "audio" if quality == "audio" else f"{quality}p"
+                    self.send_header("Content-Disposition", f'attachment; filename="{safe_title}_{suffix}.{ext}"')
+                cl = upstream.getheader("Content-Length")
+                if cl:
+                    self.send_header("Content-Length", cl)
+                cr = upstream.getheader("Content-Range")
+                if cr:
+                    self.send_header("Content-Range", cr)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+
+                while True:
+                    chunk = upstream.read(262144)
+                    if not chunk:
+                        completed = True
+                        break
+                    self.wfile.write(chunk)
+
+                reusable = completed and (upstream.getheader("Connection", "").lower() != "close")
+                _release_upstream_conn(*pool_key, conn, reusable=reusable)
+                conn = None
                 return
             except (BrokenPipeError, ConnectionResetError):
+                if conn and pool_key:
+                    _release_upstream_conn(*pool_key, conn, reusable=False)
                 return
             except Exception as e:
+                if conn and pool_key:
+                    _release_upstream_conn(*pool_key, conn, reusable=False)
                 if attempt == 0:
                     continue
                 try:
