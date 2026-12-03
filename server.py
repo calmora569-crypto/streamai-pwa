@@ -5,7 +5,8 @@ Zero-API-key YouTube search, ad-free direct stream proxy, captions, and free AI 
 """
 
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs, quote
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse, parse_qs, quote, unquote
 import urllib.request
 import urllib.error
 import json
@@ -975,7 +976,7 @@ def _format_flat_prompt(system_prompt, clean_history):
 
 def _call_devtoolbox(system_prompt, clean_history):
     prompt = _format_flat_prompt(system_prompt, clean_history)
-    payload = {"prompt": prompt[:5500]}
+    payload = {"prompt": prompt[:5500], "max_tokens": 1100}
     req = urllib.request.Request(
         DEVTOOLBOX_ENDPOINT,
         data=json.dumps(payload).encode("utf-8"),
@@ -1181,6 +1182,332 @@ def ask_ai_assistant(video_id, current_time, chat_history, video_meta_hint=None,
     }
 
 
+OVH_VISION_MODELS = ["qwen3-vl-30b-a3b", "gemma-4-26b-a4b"]
+
+
+def _clean_search_phrase(text, max_words=10):
+    s = re.sub(r"\$\$?|\\[a-zA-Z]+|[{}]", " ", text or "")
+    s = re.sub(r"\s+", " ", s).strip(" \"'.,:;!?")
+    words = s.split()
+    return " ".join(words[:max_words])
+
+
+def _parse_solver_sections(raw_text, fallback_note=""):
+    text = (raw_text or "").strip()
+    question = ""
+    exact_query = ""
+    yt_query = ""
+
+    m_q = re.search(r"(?mi)^\s*QUESTION:\s*(.+)$", text)
+    m_e = re.search(r"(?mi)^\s*EXACT_QUERY:\s*(.+)$", text)
+    m_y = re.search(r"(?mi)^\s*YOUTUBE_QUERY:\s*(.+)$", text)
+    m_s = re.search(r"(?is)^\s*SOLUTION:\s*\n?(.+)\Z", text, re.M)
+
+    if m_q:
+        question = re.sub(r"\s+", " ", m_q.group(1)).strip()
+    if m_e:
+        exact_query = re.sub(r"\s+", " ", m_e.group(1)).strip().strip('"\'')
+    if m_y:
+        yt_query = re.sub(r"\s+", " ", m_y.group(1)).strip().strip('"\'')
+
+    if m_s:
+        solution = m_s.group(1).strip()
+    else:
+        # Strip leading metadata tag lines cleanly when model jumps straight into ### headings
+        cleaned_lines = []
+        skipping_header = True
+        for ln in text.splitlines():
+            if skipping_header and re.match(r"^\s*(?:QUESTION|EXACT_QUERY|YOUTUBE_QUERY|SOLUTION)\s*:", ln, re.I):
+                continue
+            if skipping_header and not ln.strip():
+                continue
+            skipping_header = False
+            cleaned_lines.append(ln)
+        solution = "\n".join(cleaned_lines).strip() or text
+
+    if not exact_query:
+        exact_query = _clean_search_phrase(question or fallback_note or yt_query, max_words=12)
+    if not yt_query:
+        yt_query = _clean_search_phrase(exact_query or question or fallback_note or "math science solution", max_words=7)
+    return question, exact_query, yt_query, solution
+
+
+def _ddg_youtube_videos(query, limit=8):
+    if not query or not query.strip():
+        return []
+    url = f"https://html.duckduckgo.com/html/?q={quote('site:youtube.com ' + query.strip())}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
+        },
+    )
+    found = []
+    seen = set()
+    try:
+        raw_html = urllib.request.urlopen(req, timeout=7).read().decode("utf-8", "ignore")
+        anchors = re.findall(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', raw_html, re.S)
+        for href, raw_title in anchors:
+            decoded_url = unquote(href)
+            if "uddg=" in decoded_url:
+                try:
+                    qs = parse_qs(urlparse(decoded_url).query)
+                    if qs.get("uddg"):
+                        decoded_url = unquote(qs["uddg"][0])
+                except Exception:
+                    pass
+            m_vid = re.search(r"(?:watch\?v=|youtu\.be/|shorts/|embed/|live/)([a-zA-Z0-9_-]{11})", decoded_url)
+            if not m_vid:
+                continue
+            vid = m_vid.group(1)
+            if vid in seen:
+                continue
+            seen.add(vid)
+            title = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+            title = re.sub(r"\s*-\s*YouTube\s*$", "", title, flags=re.I).strip() or f"Video Solution ({vid})"
+            found.append({
+                "id": vid,
+                "title": title,
+                "channel": "Web Search Match",
+                "duration": "",
+                "views": "Exact Question",
+                "published": "Google/Web",
+                "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                "avatar": "",
+                "_from_web": True,
+            })
+            if len(found) >= limit:
+                break
+    except Exception:
+        return []
+    return found
+
+
+def _enrich_web_video(item):
+    vid = item.get("id", "")
+    if not vid or not item.get("_from_web"):
+        return item
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url={quote('https://www.youtube.com/watch?v=' + vid)}&format=json"
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": USER_AGENT})
+        data = json.loads(urllib.request.urlopen(req, timeout=3.5).read().decode("utf-8", "ignore"))
+        if data.get("title"):
+            item["title"] = data["title"]
+        if data.get("author_name"):
+            item["channel"] = data["author_name"]
+    except Exception:
+        pass
+    return item
+
+
+def _rank_solver_videos(question_text, exact_query, exact_yt, web_yt, topic_yt, limit=12):
+    merged = {}
+    order_bonus = {}
+
+    # Preserve rich YouTube metadata first, track which sources matched each ID
+    for bonus, source_list in ((45, exact_yt), (55, web_yt), (15, topic_yt)):
+        for idx, v in enumerate(source_list or []):
+            vid = v.get("id")
+            if not vid:
+                continue
+            pos_score = max(0, 12 - idx)
+            if vid not in merged:
+                merged[vid] = dict(v)
+                order_bonus[vid] = bonus + pos_score
+            else:
+                # Prefer native YouTube metadata over sparse web item
+                if merged[vid].get("_from_web") and not v.get("_from_web"):
+                    merged[vid] = dict(v)
+                order_bonus[vid] += bonus // 2 + 12  # boost videos found in multiple searches
+
+    # Enrich top DDG-only results with real YouTube channel + full title
+    web_only = [v for v in merged.values() if v.get("_from_web")][:4]
+    if web_only:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_enrich_web_video, web_only))
+
+    q_norm = re.sub(r"[^a-z0-9\s=+\-*/^.]", " ", (question_text or exact_query or "").lower())
+    q_tokens = [t for t in re.split(r"[^a-z0-9]+", q_norm) if len(t) >= 2]
+    # Also extract dense math expression like "2x+5=15"
+    compact_exprs = re.findall(r"[0-9a-zA-Z]+\s*[+\-*/=]\s*[0-9a-zA-Z+\-*/=\s]+", question_text or exact_query or "")
+    compact_exprs = [re.sub(r"\s+", "", ex.lower()) for ex in compact_exprs if len(ex.strip()) >= 4]
+
+    scored = []
+    for vid, item in merged.items():
+        title_l = (item.get("title") or "").lower()
+        title_compact = re.sub(r"\s+", "", title_l)
+        score = order_bonus.get(vid, 0)
+        for ex in compact_exprs:
+            if ex in title_compact:
+                score += 90
+        if q_tokens:
+            hits = sum(1 for tok in set(q_tokens) if tok in title_l)
+            score += hits * 10
+        item.pop("_from_web", None)
+        scored.append((score, item))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in scored[:limit]]
+
+
+def _ocr_space_extract(image_data_url):
+    from urllib.parse import urlencode
+    form = urlencode({
+        "apikey": "helloworld",
+        "base64Image": image_data_url,
+        "language": "eng",
+        "OCREngine": "2",
+        "scale": "true",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.ocr.space/parse/image",
+        data=form,
+        headers={"User-Agent": USER_AGENT},
+    )
+    resp = urllib.request.urlopen(req, timeout=15)
+    body = json.loads(resp.read().decode("utf-8", "ignore"))
+    parts = [p.get("ParsedText", "").strip() for p in body.get("ParsedResults", []) if p.get("ParsedText")]
+    return "\n".join(parts).strip()
+
+
+def solve_question_image(image_data, note="", ai_lang="auto"):
+    if not re.match(r"^data:image/(?:jpeg|jpg|png|webp);base64,.+$", image_data or "", re.S):
+        raise ValueError("Please upload a valid JPG, PNG, or WebP image")
+
+    lang_hint = {
+        "hinglish": "Write explanations in very easy, friendly Hinglish (simple Hindi written in English letters).",
+        "hindi": "Write explanations in simple, clear Hindi (Devanagari script).",
+        "english": "Write explanations in very simple, crystal-clear English.",
+    }.get(ai_lang, "Write explanations in very easy Hinglish (simple Hindi in English letters) unless the student's note asks for Hindi or English.")
+
+    format_rules = (
+        "Return your answer in this EXACT structured format:\n"
+        "QUESTION: <write the exact question/equation from the image cleanly in 1-2 lines>\n"
+        "EXACT_QUERY: <exact short searchable query matching this specific question or numbers/equation, e.g. solve 2x + 5 = 15, max 10 words>\n"
+        "YOUTUBE_QUERY: <4-7 word topic search query for learning this concept on YouTube>\n"
+        "SOLUTION:\n"
+        "### Given / Question\n"
+        "<briefly state what is given and what to find>\n\n"
+        "### Concept / Formula\n"
+        "<state the key formula, rule, or theorem cleanly>\n\n"
+        "### Step-by-Step Solution\n"
+        "1. **Step 1:** <clear step and calculation>\n"
+        "2. **Step 2:** <next step and calculation>\n\n"
+        "### Final Answer\n"
+        "**<clear final result>**\n\n"
+        "Formatting rule: Write like ChatGPT — very clean headings, numbered steps, bold key numbers/terms, and readable math symbols (×, ÷, √, ², π, ≈, =, fractions as a/b). Avoid messy raw LaTeX backslashes."
+    )
+
+    prompt_text = (
+        "You are an expert, friendly AI tutor helping a student solve a question from an image.\n"
+        f"{lang_hint}\n"
+        "Carefully read the question/problem in the image"
+        + (f" (Student note: {note})" if note else "")
+        + ".\n" + format_rules
+    )
+
+    used_model = ""
+    raw_answer = ""
+    now = time.time()
+
+    # 1. Try OVH Vision models (qwen3-vl-30b-a3b, gemma-4-26b-a4b)
+    with _CACHE_LOCK:
+        ovh_ready = _AI_MODEL_COOLDOWN.get("ovh_vision", 0)
+    if now >= ovh_ready:
+        for v_model in OVH_VISION_MODELS:
+            try:
+                payload = {
+                    "model": v_model,
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt_text},
+                            {"type": "image_url", "image_url": {"url": image_data}},
+                        ],
+                    }],
+                    "max_tokens": 1100,
+                    "temperature": 0.25,
+                }
+                req = urllib.request.Request(
+                    OVH_ENDPOINT,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+                )
+                resp = urllib.request.urlopen(req, timeout=22)
+                body = json.loads(resp.read().decode("utf-8", "ignore"))
+                content = (body["choices"][0]["message"].get("content") or "").strip()
+                if content:
+                    raw_answer = content
+                    used_model = v_model
+                    break
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    with _CACHE_LOCK:
+                        _AI_MODEL_COOLDOWN["ovh_vision"] = time.time() + 45
+                    break
+                continue
+            except Exception:
+                continue
+
+    # 2. Backup: OCR.space text extraction + fast free Text LLM solver
+    if not raw_answer:
+        ocr_text = ""
+        try:
+            ocr_text = _ocr_space_extract(image_data)
+        except Exception:
+            pass
+        combined_q = "\n".join(x for x in (ocr_text, note) if x).strip()
+        if not combined_q:
+            raise RuntimeError("Image se saval read nahi ho paya. Kripya saaf photo upload karein ya neeche thoda hint likh dein.")
+
+        text_prompt = (
+            f"Question text extracted from photo (fix minor OCR typos if obvious):\n{combined_q}\n\n"
+            f"{lang_hint}\n"
+            + format_rules
+        )
+        try:
+            raw_answer = _call_pollinations([
+                {"role": "system", "content": "You are an expert student tutor. Always write complete, crisp, ChatGPT-formatted solutions without cutting off."},
+                {"role": "user", "content": text_prompt},
+            ])
+            used_model = "ocr+pollinations-openai"
+        except Exception:
+            try:
+                raw_answer, mdl = _call_devtoolbox("You are an expert student tutor.", [{"role": "user", "content": text_prompt}])
+                used_model = f"ocr+{mdl}"
+            except Exception:
+                raw_answer = f"QUESTION: {combined_q}\nEXACT_QUERY: {combined_q[:70]}\nYOUTUBE_QUERY: {combined_q[:50]}\nSOLUTION:\n### Given / Question\n{combined_q}\n\n(AI solver abhi busy hai, thodi der baad dubara try karein.)"
+                used_model = "ocr-only"
+
+    question, exact_query, yt_query, solution = _parse_solver_sections(raw_answer, note)
+
+    # Search exact question on YouTube + web (DuckDuckGo site:youtube.com) + topic query in parallel
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_exact = pool.submit(youtube_search, exact_query, 10) if exact_query else None
+        f_web = pool.submit(_ddg_youtube_videos, exact_query or question, 8) if (exact_query or question) else None
+        f_topic = (
+            pool.submit(youtube_search, yt_query, 10)
+            if (yt_query and yt_query.lower() != (exact_query or "").lower())
+            else None
+        )
+        exact_yt = f_exact.result() if f_exact else []
+        web_yt = f_web.result() if f_web else []
+        topic_yt = f_topic.result() if f_topic else []
+
+    videos = _rank_solver_videos(question, exact_query, exact_yt, web_yt, topic_yt, limit=12)
+
+    return {
+        "ok": True,
+        "question": question,
+        "solution": solution,
+        "youtube_query": exact_query or yt_query,
+        "topic_query": yt_query,
+        "videos": videos,
+        "model": used_model,
+    }
+
+
 def _guard_secret():
     os.makedirs(GUARD_DIR, exist_ok=True)
     if os.path.isfile(GUARD_SECRET_FILE):
@@ -1365,7 +1692,13 @@ class StreamAIHandler(BaseHTTPRequestHandler):
             q = (qs.get("q", [""])[0] or "").strip()
             if not q:
                 return self._send_json(400, {"error": "Missing query"})
-            results = youtube_search(q)
+            if qs.get("web", [""])[0] == "1":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_yt = pool.submit(youtube_search, q, 12)
+                    f_web = pool.submit(_ddg_youtube_videos, q, 8)
+                    results = _rank_solver_videos(q, q, f_yt.result(), f_web.result(), [], limit=12)
+            else:
+                results = youtube_search(q)
             return self._send_json(200, {"query": q, "results": results})
 
         if path == "/api/trending":
@@ -1643,6 +1976,18 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                             pass
                     _guard_save_index(uname, items)
             return self._send_json(200, {"ok": True})
+
+        if path == "/api/solve-image":
+            try:
+                img_data = body.get("imageData") or ""
+                note = (body.get("note") or "").strip()
+                ai_lang = (body.get("aiLang") or "auto").strip().lower()
+                res = solve_question_image(img_data, note, ai_lang)
+                return self._send_json(200, res)
+            except ValueError as e:
+                return self._send_json(400, {"error": str(e)})
+            except Exception as e:
+                return self._send_json(500, {"error": str(e)})
 
         if path != "/api/ai":
             self.send_error(404)
