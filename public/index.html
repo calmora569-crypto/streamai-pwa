@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=9" />
+  <link rel="stylesheet" href="/styles.css?v=11" />
 </head>
 <body>
   <div class="app-shell">
@@ -38,6 +38,9 @@
           <button type="button" id="voiceBtn" class="voice-btn hidden" aria-label="Voice search" title="Voice search">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0014 0M12 17v5M8 22h8"/></svg>
           </button>
+          <button type="button" id="photoQuickBtn" class="voice-btn" aria-label="Solve question from photo" title="Saval ki photo se answer paayein">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          </button>
         </div>
         <button type="submit" class="search-submit">Search</button>
       </form>
@@ -58,6 +61,7 @@
       <button class="nav-tab active" data-tab="browse">Home</button>
       <button class="nav-tab" data-tab="library">Saved &amp; Playlists</button>
       <button class="nav-tab" data-tab="history">Watch &amp; Chat History</button>
+      <button class="nav-tab" data-tab="solver">Ask by Photo</button>
       <button class="nav-tab" data-tab="guard">Guard Cam</button>
       <button class="nav-tab" data-tab="settings">Settings &amp; About</button>
     </nav>
@@ -284,6 +288,71 @@
               </div>
               <div id="guardGalleryGrid" class="guard-gallery-grid"></div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4b. Ask by Photo (Question Image -> Step-by-Step Answer + YouTube Videos) -->
+      <section id="solverView" class="solver-view hidden">
+        <div class="settings-card solver-upload-card">
+          <div class="section-header" style="margin-top:0;">
+            <div>
+              <h2>Photo Question Solver</h2>
+              <p class="muted-meta">Kisi bhi saval ki photo ya screenshot daalein — AI step-by-step aasan answer aur YouTube explanation videos khoj kar dega.</p>
+            </div>
+          </div>
+
+          <div class="solver-pick-row">
+            <label class="search-submit solver-file-label">
+              <span>Take Photo (Camera)</span>
+              <input id="solverCameraInput" type="file" accept="image/*" capture="environment" class="hidden" />
+            </label>
+            <label class="pill-btn accent-pill solver-file-label">
+              <span>Choose Image / Screenshot</span>
+              <input id="solverFileInput" type="file" accept="image/*" class="hidden" />
+            </label>
+          </div>
+
+          <div id="solverPreviewWrap" class="solver-preview-wrap hidden">
+            <img id="solverPreviewImg" src="" alt="Question preview" />
+            <button type="button" id="solverClearImgBtn" class="pill-btn danger-btn">Remove</button>
+          </div>
+
+          <form id="solverForm" class="solver-form">
+            <input id="solverNoteInput" type="text" placeholder="Optional note (e.g. Hindi me samjhao, sirf step 2 explain karo...)" />
+            <button type="submit" id="solverSubmitBtn" class="search-submit">Solve &amp; Find Videos</button>
+          </form>
+        </div>
+
+        <div id="solverResultsArea" class="solver-results-area hidden">
+          <!-- Step-by-Step Solution -->
+          <div class="settings-card solver-answer-card">
+            <div class="section-header" style="margin-top:0;">
+              <h2>Step-by-Step Easy Answer</h2>
+              <button type="button" id="solverCopyBtn" class="pill-btn">Copy Answer</button>
+            </div>
+            <div id="solverDetectedQ" class="solver-detected-q hidden"></div>
+            <div id="solverAnswerBody" class="solver-answer-body"></div>
+            <span id="solverModelTag" class="ai-model-tag"></span>
+
+            <!-- Follow-up doubts on this photo question -->
+            <div id="solverDoubtMessages" class="ai-messages" style="margin-top:12px;"></div>
+            <form id="solverDoubtForm" class="ai-input-row">
+              <input id="solverDoubtInput" type="text" placeholder="Is answer me koi doubt hai? Yahan poochein..." autocomplete="off" />
+              <button type="submit" id="solverDoubtSendBtn" class="ai-send-btn">Ask</button>
+            </form>
+          </div>
+
+          <!-- Matching YouTube Videos -->
+          <div class="settings-card">
+            <div class="section-header" style="margin-top:0;">
+              <h2>YouTube Explanation Videos</h2>
+            </div>
+            <form id="solverYtForm" class="modal-new-form" style="margin-bottom:14px;">
+              <input id="solverYtQueryInput" type="text" placeholder="YouTube search topic..." />
+              <button type="submit" id="solverYtReSearchBtn" class="pill-btn accent-pill">Search</button>
+            </form>
+            <div id="solverVideoGrid" class="video-grid"></div>
           </div>
         </div>
       </section>
@@ -602,7 +671,7 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=9"></script>
+  <script src="/app.js?v=11"></script>
   <script>
     if (!window.__STREAMAI_LOADED__) {
       (async function () {
