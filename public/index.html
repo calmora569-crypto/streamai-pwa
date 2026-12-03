@@ -13,7 +13,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=12" />
+  <link rel="stylesheet" href="/styles.css?v=13" />
 </head>
 <body>
   <div class="app-shell">
@@ -492,10 +492,10 @@
         <div class="watch-primary">
           <!-- Custom App Player Container (Fullscreen target) -->
           <div class="player-frame" id="playerFrame">
-            <video id="videoPlayer" playsinline preload="metadata" controlsList="nodownload" crossorigin="anonymous">
+            <video id="videoPlayer" playsinline preload="auto" controlsList="nodownload" crossorigin="anonymous">
               <track id="captionTrack" kind="subtitles" srclang="en" label="Captions" />
             </video>
-            <audio id="audioPlayer" preload="metadata" crossorigin="anonymous"></audio>
+            <audio id="audioPlayer" preload="auto" crossorigin="anonymous"></audio>
 
             <!-- Fallback Clean No-Cookie Embed if direct stream is unavailable -->
             <iframe id="embedFallback" class="embed-fallback hidden" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
@@ -506,6 +506,7 @@
             <div id="playerLoader" class="player-loader hidden">
               <div class="spinner"></div>
               <span id="playerLoaderText">Loading ad-free stream...</span>
+              <button type="button" id="fastEmbedFallbackBtn" class="pill-btn accent-pill hidden" style="margin-top:6px;">⚡ Instant Play (Fast Mode)</button>
             </div>
 
             <!-- Custom Player Toolbar (works inside Fullscreen too!) -->
@@ -673,7 +674,7 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=12"></script>
+  <script src="/app.js?v=13"></script>
   <script>
     if (!window.__STREAMAI_LOADED__) {
       (async function () {
