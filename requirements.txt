@@ -1,2 +1,2 @@
-yt-dlp>=2026.1.1
+yt-dlp[default]>=2026.1.1
 edge-tts>=6.1.0
