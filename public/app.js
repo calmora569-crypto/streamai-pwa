@@ -1535,6 +1535,10 @@
       }
     } catch {
       if (state.currentVideo && state.currentVideo.id === vid) {
+        if (startMode === "direct" && !String(vid).startsWith("u_")) {
+          applyPlayerMode("embed", vid);
+          showToast("Switched to clean embed for this video");
+        }
         aiContextStatus.textContent = "Metadata mode • Ask anything";
         relatedList.innerHTML = `<p class="muted-meta">Could not load related videos.</p>`;
       }
