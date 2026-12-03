@@ -1,9 +1,9 @@
-const CACHE_NAME = "streamai-shell-v11";
+const CACHE_NAME = "streamai-shell-v12";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/styles.css?v=11",
-  "/app.js?v=11",
+  "/styles.css?v=12",
+  "/app.js?v=12",
   "/manifest.webmanifest",
   "/icons/icon.svg",
   "/icons/icon-192.png",
