@@ -162,6 +162,29 @@
   const playerLoader = $("playerLoader");
   const playerLoaderText = $("playerLoaderText");
   const fastEmbedFallbackBtn = $("fastEmbedFallbackBtn");
+  const tutorMarkCanvas = $("tutorMarkCanvas");
+  const tutorMarkToolbar = $("tutorMarkToolbar");
+  const tutorMarkClearBtn = $("tutorMarkClearBtn");
+  const tutorMarkDoneBtn = $("tutorMarkDoneBtn");
+  const playerTutorFabWrap = $("playerTutorFabWrap");
+  const toggleMarkFrameBtn = $("toggleMarkFrameBtn");
+  const holdAskBtn = $("holdAskBtn");
+  const tutorListeningBanner = $("tutorListeningBanner");
+  const tutorListeningText = $("tutorListeningText");
+  const tutorSlideOverlay = $("tutorSlideOverlay");
+  const tutorSlideTitle = $("tutorSlideTitle");
+  const tutorVoiceMuteBtn = $("tutorVoiceMuteBtn");
+  const tutorSlideCloseBtn = $("tutorSlideCloseBtn");
+  const tutorBoardCanvas = $("tutorBoardCanvas");
+  const tutorCaptionText = $("tutorCaptionText");
+  const tutorStepChips = $("tutorStepChips");
+  const tutorReplayBtn = $("tutorReplayBtn");
+  const tutorResumeVideoBtn = $("tutorResumeVideoBtn");
+  const tutorAskForm = $("tutorAskForm");
+  const tutorAskInput = $("tutorAskInput");
+  const tutorAskSendBtn = $("tutorAskSendBtn");
+  const tutorSlideModel = $("tutorSlideModel");
+  const tutorVoiceAudio = $("tutorVoiceAudio");
   const customControlsBar = $("customControlsBar");
   const playPauseBtn = $("playPauseBtn");
   const rewBtn = $("rewBtn");
@@ -1214,6 +1237,7 @@
     try { videoEl.pause(); } catch {}
     try { audioEl.pause(); } catch {}
     try { embedEl.src = ""; } catch {}
+    if (typeof stopTutorSession === "function") stopTutorSession(true);
   }
 
   let _fastFallbackTimer = null;
@@ -1842,6 +1866,577 @@
     const btn = e.target.closest(".chapter-pill");
     if (btn) seekTo(Number(btn.dataset.sec || 0));
   });
+
+  // =========================================================================
+  // Interactive Hold-to-Ask Human Voice + Live Screen Scratchpad Tutor
+  // =========================================================================
+  const tutorState = {
+    steps: [],
+    title: "",
+    finalAnswer: "",
+    activeStep: 0,
+    muted: false,
+    runId: 0,
+    animId: 0,
+    markMode: false,
+    hasMarks: false,
+    ttsCache: new Map(),
+    holding: false,
+    holdStart: 0,
+    recog: null,
+    spokenText: ""
+  };
+
+  function stopTutorVoiceOnly() {
+    tutorState.runId++;
+    cancelAnimationFrame(tutorState.animId);
+    try {
+      tutorVoiceAudio.pause();
+      tutorVoiceAudio.removeAttribute("src");
+    } catch {}
+    try {
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+    } catch {}
+  }
+
+  function stopTutorSession(hideOverlay = false) {
+    stopTutorVoiceOnly();
+    tutorListeningBanner.classList.add("hidden");
+    holdAskBtn.classList.remove("listening");
+    if (hideOverlay) {
+      tutorSlideOverlay.classList.add("hidden");
+      clearMarkCanvas();
+      tutorMarkCanvas.classList.add("hidden");
+      tutorMarkToolbar.classList.add("hidden");
+      tutorState.markMode = false;
+    }
+  }
+
+  function clearMarkCanvas() {
+    tutorState.hasMarks = false;
+    try {
+      const ctx = tutorMarkCanvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, tutorMarkCanvas.width, tutorMarkCanvas.height);
+    } catch {}
+  }
+
+  function resizeMarkCanvas() {
+    const rect = playerFrame.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    tutorMarkCanvas.width = Math.max(320, Math.floor(rect.width));
+    tutorMarkCanvas.height = Math.max(180, Math.floor(rect.height - 54));
+  }
+
+  function setMarkMode(on) {
+    tutorState.markMode = on;
+    tutorMarkCanvas.classList.toggle("hidden", !on);
+    tutorMarkToolbar.classList.toggle("hidden", !on);
+    toggleMarkFrameBtn.classList.toggle("accent", on);
+    if (on) {
+      try { videoEl.pause(); audioEl.pause(); } catch {}
+      resizeMarkCanvas();
+    }
+  }
+
+  toggleMarkFrameBtn.addEventListener("click", () => {
+    setMarkMode(!tutorState.markMode);
+  });
+  tutorMarkClearBtn.addEventListener("click", clearMarkCanvas);
+  tutorMarkDoneBtn.addEventListener("click", () => {
+    tutorMarkToolbar.classList.add("hidden");
+    tutorState.markMode = false;
+    toggleMarkFrameBtn.classList.remove("accent");
+    showToast("Mark ready! Ab mic hold karke poochein ya tap karein");
+  });
+
+  (() => {
+    let drawing = false;
+    let lastX = 0;
+    let lastY = 0;
+    const getPos = (e) => {
+      const r = tutorMarkCanvas.getBoundingClientRect();
+      return [
+        ((e.clientX - r.left) / Math.max(1, r.width)) * tutorMarkCanvas.width,
+        ((e.clientY - r.top) / Math.max(1, r.height)) * tutorMarkCanvas.height
+      ];
+    };
+    tutorMarkCanvas.addEventListener("pointerdown", (e) => {
+      drawing = true;
+      tutorState.hasMarks = true;
+      [lastX, lastY] = getPos(e);
+      try { tutorMarkCanvas.setPointerCapture(e.pointerId); } catch {}
+    });
+    tutorMarkCanvas.addEventListener("pointermove", (e) => {
+      if (!drawing) return;
+      const ctx = tutorMarkCanvas.getContext("2d");
+      if (!ctx) return;
+      const [x, y] = getPos(e);
+      ctx.strokeStyle = "#fde047";
+      ctx.lineWidth = 4;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.shadowColor = "rgba(239,68,68,0.85)";
+      ctx.shadowBlur = 4;
+      ctx.beginPath();
+      ctx.moveTo(lastX, lastY);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+      lastX = x;
+      lastY = y;
+    });
+    const endDraw = () => { drawing = false; };
+    tutorMarkCanvas.addEventListener("pointerup", endDraw);
+    tutorMarkCanvas.addEventListener("pointercancel", endDraw);
+  })();
+
+  function captureTutorFrame() {
+    try {
+      const canVid = state.playerMode === "direct" && videoEl.readyState >= 2 && videoEl.videoWidth > 0;
+      if (!canVid && !tutorState.hasMarks) return "";
+      const maxW = 860;
+      const srcW = canVid ? videoEl.videoWidth : (tutorMarkCanvas.width || 640);
+      const srcH = canVid ? videoEl.videoHeight : (tutorMarkCanvas.height || 360);
+      const scale = Math.min(1, maxW / srcW);
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(320, Math.round(srcW * scale));
+      cv.height = Math.max(180, Math.round(srcH * scale));
+      const ctx = cv.getContext("2d");
+      ctx.fillStyle = "#090d16";
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      if (canVid) ctx.drawImage(videoEl, 0, 0, cv.width, cv.height);
+      if (tutorState.hasMarks && tutorMarkCanvas.width > 0) {
+        ctx.drawImage(tutorMarkCanvas, 0, 0, cv.width, cv.height);
+      }
+      return cv.toDataURL("image/jpeg", 0.78);
+    } catch {
+      return "";
+    }
+  }
+
+  function wrapCanvasText(ctx, text, maxW) {
+    const words = String(text || "").split(/\s+/);
+    const lines = [];
+    let cur = "";
+    for (const w of words) {
+      const cand = cur ? `${cur} ${w}` : w;
+      if (ctx.measureText(cand).width > maxW && cur) {
+        lines.push(cur);
+        cur = w;
+      } else {
+        cur = cand;
+      }
+    }
+    if (cur) lines.push(cur);
+    return lines;
+  }
+
+  function drawScratchDiagram(ctx, diag, boxX, boxY, boxW, boxH, progress) {
+    if (!diag || boxW < 60 || boxH < 50) return;
+    const kind = String(diag.kind || "equation").toLowerCase();
+    const lines = Array.isArray(diag.lines) ? diag.lines : [];
+    const labels = Array.isArray(diag.labels) ? diag.labels : [];
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.15, Math.min(1, progress));
+    ctx.strokeStyle = "#38bdf8";
+    ctx.fillStyle = "#e0f2fe";
+    ctx.lineWidth = 2;
+    ctx.font = "600 12px system-ui, sans-serif";
+
+    const cx = boxX + boxW / 2;
+    const cy = boxY + boxH / 2;
+
+    if (kind === "triangle") {
+      const pad = 16;
+      const x1 = boxX + pad, y1 = boxY + boxH - pad;
+      const x2 = boxX + boxW - pad * 1.4, y2 = y1;
+      const x3 = x1, y3 = boxY + pad;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.lineTo(x3, y3);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.strokeRect(x1, y1 - 10, 10, 10);
+      ctx.fillStyle = "#fde047";
+      ctx.fillText(labels[0] || "a", x1 - 12, (y1 + y3) / 2);
+      ctx.fillText(labels[1] || "b", (x1 + x2) / 2, y1 + 13);
+      ctx.fillText(labels[2] || "c", (x2 + x3) / 2 + 6, (y2 + y3) / 2 - 4);
+    } else if (kind === "circle") {
+      const r = Math.min(boxW, boxH) * 0.34;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2 * progress);
+      ctx.stroke();
+      ctx.fillStyle = "#fde047";
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx + r * progress, cy);
+      ctx.strokeStyle = "#fde047";
+      ctx.stroke();
+      ctx.fillText(labels[0] || "r", cx + r * 0.4, cy - 6);
+    } else if (kind === "axes") {
+      const ox = boxX + 20, oy = boxY + boxH - 18;
+      ctx.beginPath();
+      ctx.moveTo(ox, boxY + 10);
+      ctx.lineTo(ox, oy);
+      ctx.lineTo(boxX + boxW - 10, oy);
+      ctx.stroke();
+      ctx.strokeStyle = "#a78bfa";
+      ctx.beginPath();
+      ctx.moveTo(ox, oy);
+      ctx.quadraticCurveTo(cx, boxY + 14, boxX + boxW - 14, boxY + 18);
+      ctx.stroke();
+      ctx.fillStyle = "#fde047";
+      ctx.fillText(labels[0] || "y", ox - 12, boxY + 16);
+      ctx.fillText(labels[1] || "x", boxX + boxW - 16, oy + 12);
+    } else if (kind === "flow") {
+      const shown = (lines.length ? lines : labels).slice(0, 3);
+      const stepH = Math.max(22, Math.floor((boxH - 16) / Math.max(1, shown.length)) - 6);
+      shown.forEach((txt, i) => {
+        const y = boxY + 6 + i * (stepH + 8);
+        ctx.strokeStyle = i === shown.length - 1 ? "#4ade80" : "#7c5cff";
+        ctx.fillStyle = "rgba(124,92,255,0.14)";
+        ctx.fillRect(boxX + 6, y, boxW - 12, stepH);
+        ctx.strokeRect(boxX + 6, y, boxW - 12, stepH);
+        ctx.fillStyle = "#f1f5f9";
+        ctx.fillText(String(txt).slice(0, 26), boxX + 12, y + stepH / 2 + 4);
+      });
+    } else {
+      // Equation / formula / highlight chalk box
+      ctx.fillStyle = "rgba(56, 189, 248, 0.08)";
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+      ctx.fillRect(boxX + 4, boxY + 4, boxW - 8, boxH - 8);
+      ctx.strokeRect(boxX + 4, boxY + 4, boxW - 8, boxH - 8);
+      const showLines = (lines.length ? lines : labels).slice(0, 4);
+      ctx.fillStyle = "#fde047";
+      ctx.font = "700 13px ui-monospace, monospace";
+      showLines.forEach((ln, i) => {
+        ctx.fillText(String(ln).slice(0, 28), boxX + 12, boxY + 26 + i * 21);
+      });
+    }
+    ctx.restore();
+  }
+
+  function renderScratchBoard(activeIdx, progress) {
+    const rect = tutorBoardCanvas.parentElement.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(240, Math.floor(rect.width || 360));
+    const h = Math.max(120, Math.floor(rect.height || 170));
+    if (tutorBoardCanvas.width !== Math.floor(w * dpr) || tutorBoardCanvas.height !== Math.floor(h * dpr)) {
+      tutorBoardCanvas.width = Math.floor(w * dpr);
+      tutorBoardCanvas.height = Math.floor(h * dpr);
+    }
+    const ctx = tutorBoardCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const steps = tutorState.steps || [];
+    if (!steps.length) return;
+
+    const splitDiag = w >= 290;
+    const textColW = splitDiag ? Math.floor(w * 0.56) : w - 18;
+    let curY = 14;
+
+    ctx.font = "600 12.5px system-ui, -apple-system, sans-serif";
+    for (let i = 0; i <= Math.min(activeIdx, steps.length - 1); i++) {
+      const st = steps[i];
+      const isCur = i === activeIdx;
+      const p = isCur ? Math.max(0.05, Math.min(1, progress)) : 1;
+      const wrapped = wrapCanvasText(ctx, `${i + 1}. ${st.board_text}`, textColW - 14);
+      const blockH = wrapped.length * 16 + 8;
+
+      if (curY + blockH > h - 28 && i < activeIdx) continue;
+
+      ctx.save();
+      if (isCur) {
+        ctx.fillStyle = "rgba(124, 92, 255, 0.16)";
+        ctx.fillRect(8, curY - 11, textColW - 4, blockH);
+        ctx.beginPath();
+        ctx.rect(8, curY - 12, (textColW - 2) * p, blockH + 4);
+        ctx.clip();
+      }
+      ctx.fillStyle = isCur ? "#fef08a" : "#cbd5e1";
+      wrapped.forEach((line, li) => {
+        ctx.fillText(line, 13, curY + li * 16 + 2);
+      });
+      if (isCur && p > 0.25) {
+        ctx.strokeStyle = "#a78bfa";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(13, curY + wrapped.length * 16 - 9);
+        ctx.lineTo(13 + (textColW - 20) * p, curY + wrapped.length * 16 - 9);
+        ctx.stroke();
+      }
+      ctx.restore();
+      curY += blockH + 4;
+    }
+
+    const curStep = steps[Math.min(activeIdx, steps.length - 1)];
+    if (splitDiag && curStep?.diagram) {
+      drawScratchDiagram(ctx, curStep.diagram, textColW + 10, 8, w - textColW - 16, h - (tutorState.finalAnswer ? 36 : 16), progress);
+    }
+
+    if (tutorState.finalAnswer && activeIdx >= steps.length - 1 && progress > 0.6) {
+      ctx.save();
+      ctx.fillStyle = "rgba(34, 197, 94, 0.2)";
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.65)";
+      ctx.fillRect(8, h - 28, w - 16, 22);
+      ctx.strokeRect(8, h - 28, w - 16, 22);
+      ctx.fillStyle = "#86efac";
+      ctx.font = "700 12px system-ui, sans-serif";
+      ctx.fillText(`Ans: ${tutorState.finalAnswer}`.slice(0, 48), 14, h - 13);
+      ctx.restore();
+    }
+  }
+
+  async function fetchTtsUrl(text) {
+    const key = `${state.settings.aiLang}:${text}`;
+    if (tutorState.ttsCache.has(key)) return tutorState.ttsCache.get(key);
+    const url = `/api/tts?lang=${encodeURIComponent(state.settings.aiLang)}&text=${encodeURIComponent(text)}`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error("tts unavailable");
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    tutorState.ttsCache.set(key, objUrl);
+    return objUrl;
+  }
+
+  function speakBrowserFallback(text, onDone, runToken) {
+    if (!window.speechSynthesis || tutorState.muted) {
+      setTimeout(() => { if (tutorState.runId === runToken) onDone(); }, Math.min(4500, Math.max(1800, text.length * 48)));
+      return;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      const utt = new SpeechSynthesisUtterance(text);
+      utt.lang = state.settings.aiLang === "english" ? "en-IN" : "hi-IN";
+      utt.rate = 1.02;
+      utt.onend = () => { if (tutorState.runId === runToken) onDone(); };
+      utt.onerror = () => { if (tutorState.runId === runToken) onDone(); };
+      window.speechSynthesis.speak(utt);
+    } catch {
+      setTimeout(() => { if (tutorState.runId === runToken) onDone(); }, 2600);
+    }
+  }
+
+  async function playTutorStep(idx, autoAdvance = true) {
+    const steps = tutorState.steps || [];
+    if (!steps.length || idx >= steps.length) return;
+    stopTutorVoiceOnly();
+    const myRun = tutorState.runId;
+    tutorState.activeStep = idx;
+
+    tutorStepChips.querySelectorAll(".tutor-step-chip").forEach((c, ci) => {
+      c.classList.toggle("active", ci === idx);
+    });
+    const st = steps[idx];
+    tutorCaptionText.textContent = st.say || st.board_text;
+
+    // Preload next step voice smoothly in background
+    if (!tutorState.muted && idx + 1 < steps.length) {
+      fetchTtsUrl(steps[idx + 1].say).catch(() => {});
+    }
+
+    // Animate chalkboard pen reveal smoothly (~1.35s)
+    const startTs = performance.now();
+    const animTick = (nowTs) => {
+      if (tutorState.runId !== myRun) return;
+      const prog = Math.min(1, (nowTs - startTs) / 1350);
+      renderScratchBoard(idx, prog);
+      if (prog < 1) tutorState.animId = requestAnimationFrame(animTick);
+    };
+    tutorState.animId = requestAnimationFrame(animTick);
+
+    const proceedNext = () => {
+      if (tutorState.runId !== myRun) return;
+      if (autoAdvance && idx + 1 < steps.length) {
+        playTutorStep(idx + 1, true);
+      }
+    };
+
+    if (tutorState.muted) {
+      setTimeout(proceedNext, Math.min(4000, Math.max(2000, (st.say || "").length * 45)));
+      return;
+    }
+
+    try {
+      const audioSrc = await fetchTtsUrl(st.say);
+      if (tutorState.runId !== myRun) return;
+      tutorVoiceAudio.src = audioSrc;
+      tutorVoiceAudio.onended = proceedNext;
+      tutorVoiceAudio.onerror = () => speakBrowserFallback(st.say, proceedNext, myRun);
+      await tutorVoiceAudio.play();
+    } catch {
+      if (tutorState.runId === myRun) speakBrowserFallback(st.say, proceedNext, myRun);
+    }
+  }
+
+  async function askVideoScratchTutor(questionText) {
+    if (!state.currentVideo?.id) return;
+    const q = (questionText || "").trim() || "Screen par jo step hai use aasan tarike se samjhao.";
+    stopTutorVoiceOnly();
+    try { videoEl.pause(); audioEl.pause(); } catch {}
+    tutorMarkToolbar.classList.add("hidden");
+    tutorMarkCanvas.classList.add("hidden");
+    tutorState.markMode = false;
+    toggleMarkFrameBtn.classList.remove("accent");
+
+    tutorSlideOverlay.classList.remove("hidden");
+    tutorSlideTitle.textContent = q.slice(0, 42);
+    tutorSlideModel.textContent = "";
+    tutorCaptionText.textContent = "Aapke saval ko samajh kar scratchpad aur aawaz taiyar ho rahi hai...";
+    tutorStepChips.innerHTML = "";
+    tutorState.steps = [{
+      say: "Soch raha hoon...",
+      board_text: "Board tayyar ho raha hai...",
+      diagram: { kind: "flow", lines: [q.slice(0, 26), "Loading steps..."] }
+    }];
+    tutorState.finalAnswer = "";
+    renderScratchBoard(0, 1);
+
+    const frameImg = captureTutorFrame();
+    try {
+      const res = await fetch("/api/video-tutor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoId: state.currentVideo.id,
+          currentTime: videoEl.currentTime || 0,
+          question: q,
+          imageData: frameImg,
+          aiLang: state.settings.aiLang,
+          videoMeta: {
+            title: state.currentVideo.title,
+            channel: state.currentVideo.channel,
+            description: state.currentVideo.description
+          }
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || "Tutor error");
+
+      clearMarkCanvas();
+      tutorState.title = data.title || "Explanation";
+      tutorState.steps = Array.isArray(data.steps) && data.steps.length ? data.steps : [{ say: "Samjha raha hoon.", board_text: q }];
+      tutorState.finalAnswer = data.final_answer || "";
+      tutorSlideTitle.textContent = tutorState.title;
+      tutorSlideModel.textContent = data.model ? `Voice Tutor • ${data.model}` : "";
+      tutorStepChips.innerHTML = tutorState.steps
+        .map((_, idx) => `<button type="button" class="tutor-step-chip ${idx === 0 ? "active" : ""}" data-sidx="${idx}">Step ${idx + 1}</button>`)
+        .join("");
+      playTutorStep(0, true);
+    } catch (err) {
+      tutorCaptionText.textContent = err.message || "Tutor connect nahi ho paya, dubara try karein.";
+    }
+  }
+
+  tutorStepChips.addEventListener("click", (e) => {
+    const btn = e.target.closest(".tutor-step-chip");
+    if (!btn) return;
+    const idx = Number(btn.dataset.sidx);
+    if (!Number.isNaN(idx)) playTutorStep(idx, true);
+  });
+  tutorReplayBtn.addEventListener("click", () => playTutorStep(0, true));
+  tutorVoiceMuteBtn.addEventListener("click", () => {
+    tutorState.muted = !tutorState.muted;
+    tutorVoiceMuteBtn.textContent = tutorState.muted ? "🔇" : "🔊";
+    if (tutorState.muted) {
+      try { tutorVoiceAudio.pause(); } catch {}
+      try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch {}
+    } else {
+      playTutorStep(tutorState.activeStep, true);
+    }
+  });
+  const closeAndResumeVideo = () => {
+    stopTutorSession(true);
+    if (state.playerMode === "direct") videoEl.play().catch(() => {});
+  };
+  tutorSlideCloseBtn.addEventListener("click", closeAndResumeVideo);
+  tutorResumeVideoBtn.addEventListener("click", closeAndResumeVideo);
+
+  tutorAskForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = tutorAskInput.value.trim();
+    if (!q) return;
+    tutorAskInput.value = "";
+    askVideoScratchTutor(q);
+  });
+
+  // Hold-to-Ask Mic Button (press & hold to speak; quick tap opens slide input)
+  function finishMicHold() {
+    if (!tutorState.holding) return;
+    tutorState.holding = false;
+    const heldMs = Date.now() - tutorState.holdStart;
+    holdAskBtn.classList.remove("listening");
+    tutorListeningBanner.classList.add("hidden");
+    const rec = tutorState.recog;
+    tutorState.recog = null;
+    if (rec) {
+      try { rec.stop(); } catch {}
+    }
+
+    if (heldMs < 240 && !tutorState.spokenText.trim()) {
+      // Quick tap: open scratchpad slide directly with focus on input box
+      try { videoEl.pause(); audioEl.pause(); } catch {}
+      tutorSlideOverlay.classList.remove("hidden");
+      tutorCaptionText.textContent = "Mic button dabaye rakh kar bol sakte hain, ya neeche apna saval likh kar Ask dabayein.";
+      tutorAskInput.focus();
+      return;
+    }
+
+    setTimeout(() => {
+      const finalQ = tutorState.spokenText.trim();
+      tutorState.spokenText = "";
+      if (finalQ) {
+        askVideoScratchTutor(finalQ);
+      } else {
+        tutorSlideOverlay.classList.remove("hidden");
+        tutorCaptionText.textContent = "Aawaz clear nahi aayi — dubara Mic hold karein ya neeche saval type karein.";
+        tutorAskInput.focus();
+      }
+    }, 280);
+  }
+
+  holdAskBtn.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    tutorState.holding = true;
+    tutorState.holdStart = Date.now();
+    tutorState.spokenText = "";
+    stopTutorVoiceOnly();
+    try { videoEl.pause(); audioEl.pause(); } catch {}
+
+    holdAskBtn.classList.add("listening");
+    tutorListeningBanner.classList.remove("hidden");
+    tutorListeningText.textContent = "Sun raha hoon... bolte rahein (chhodne par answer aayega)";
+
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SR) {
+      try {
+        const rec = new SR();
+        rec.lang = state.settings.aiLang === "english" ? "en-IN" : "hi-IN";
+        rec.interimResults = true;
+        rec.continuous = true;
+        rec.onresult = (ev) => {
+          let txt = "";
+          for (let i = 0; i < ev.results.length; i++) {
+            txt += ev.results[i][0].transcript + " ";
+          }
+          tutorState.spokenText = txt.trim();
+          if (tutorState.spokenText) tutorListeningText.textContent = `"${tutorState.spokenText}"`;
+        };
+        rec.onerror = () => {};
+        rec.start();
+        tutorState.recog = rec;
+      } catch {}
+    }
+  });
+  holdAskBtn.addEventListener("pointerup", finishMicHold);
+  holdAskBtn.addEventListener("pointercancel", finishMicHold);
+  holdAskBtn.addEventListener("contextmenu", (e) => e.preventDefault());
 
   // AI Assistant & Persistent Chat History
   function initWatchAiThread(videoId, title, channel, thumbnail) {
