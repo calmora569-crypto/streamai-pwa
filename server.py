@@ -27,7 +27,12 @@ import ipaddress
 import secrets
 import socket
 import zipfile
+import asyncio
 import yt_dlp
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(BASE_DIR, "public")
@@ -1691,6 +1696,241 @@ def solve_question_image(image_data, note="", ai_lang="auto"):
     }
 
 
+_TTS_CACHE = {}
+_TTS_CACHE_ORDER = []
+
+
+def _clean_tts_text(raw):
+    s = re.sub(r"[`*_#>~]", " ", raw or "")
+    s = s.replace("→", " implies ").replace("⇒", " equals ").replace("×", " times ").replace("÷", " divided by ")
+    s = re.sub(r"\[?\b\d{1,2}:\d{2}(?::\d{2})?\b\]?", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:480]
+
+
+def synthesize_human_voice(text, lang="auto"):
+    if not edge_tts:
+        raise RuntimeError("edge-tts is not installed")
+    clean = _clean_tts_text(text)
+    if not clean:
+        raise ValueError("Missing text for speech")
+
+    has_devanagari = bool(re.search(r"[\u0900-\u097F]", clean))
+    if lang == "hindi" or has_devanagari:
+        voice = "hi-IN-SwaraNeural"
+    elif lang == "english":
+        voice = "en-IN-NeerjaNeural"
+    else:
+        # Bilingual Hinglish/Indian conversational voice
+        voice = "en-IN-NeerjaExpressiveNeural" if lang == "expressive" else "hi-IN-SwaraNeural"
+
+    cache_key = f"{voice}:{clean}"
+    with _CACHE_LOCK:
+        cached = _TTS_CACHE.get(cache_key)
+        if cached:
+            return cached
+
+    async def _gen():
+        comm = edge_tts.Communicate(clean, voice, rate="+4%")
+        buf = bytearray()
+        async for chunk in comm.stream():
+            if chunk.get("type") == "audio":
+                buf.extend(chunk["data"])
+        return bytes(buf)
+
+    loop = asyncio.new_event_loop()
+    try:
+        audio_bytes = loop.run_until_complete(_gen())
+    finally:
+        loop.close()
+
+    if not audio_bytes:
+        raise RuntimeError("Empty TTS output")
+
+    with _CACHE_LOCK:
+        _TTS_CACHE[cache_key] = audio_bytes
+        _TTS_CACHE_ORDER.append(cache_key)
+        while len(_TTS_CACHE_ORDER) > 80:
+            old = _TTS_CACHE_ORDER.pop(0)
+            _TTS_CACHE.pop(old, None)
+    return audio_bytes
+
+
+def _parse_tutor_json(raw_text, fallback_q=""):
+    raw = (raw_text or "").strip()
+    # Extract outermost JSON object if wrapped in markdown fences or prose
+    m_f = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S | re.I)
+    cand = m_f.group(1) if m_f else raw
+    if not cand.startswith("{"):
+        i1 = cand.find("{")
+        i2 = cand.rfind("}")
+        if i1 != -1 and i2 > i1:
+            cand = cand[i1:i2 + 1]
+    parsed = None
+    try:
+        parsed = json.loads(cand)
+    except Exception:
+        parsed = None
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list) and parsed["steps"]:
+        norm_steps = []
+        for idx, st in enumerate(parsed["steps"][:6]):
+            if isinstance(st, str):
+                norm_steps.append({
+                    "say": st,
+                    "board_text": st[:90],
+                    "diagram": {"kind": "highlight", "lines": [st[:70]], "labels": []},
+                })
+                continue
+            if not isinstance(st, dict):
+                continue
+            say = str(st.get("say") or st.get("speech") or st.get("explain") or "").strip()
+            board_text = str(st.get("board_text") or st.get("write") or st.get("board") or say[:90]).strip()
+            diag = st.get("diagram") if isinstance(st.get("diagram"), dict) else {}
+            kind = str(diag.get("kind") or "equation").lower()
+            lines = [str(x)[:75] for x in (diag.get("lines") or []) if str(x).strip()][:4]
+            if not lines and board_text:
+                lines = [ln.strip()[:75] for ln in re.split(r"\n|;", board_text) if ln.strip()][:3]
+            labels = [str(x)[:30] for x in (diag.get("labels") or []) if str(x).strip()][:4]
+            if say or board_text:
+                norm_steps.append({
+                    "say": say or board_text,
+                    "board_text": board_text or say[:90],
+                    "diagram": {"kind": kind, "lines": lines, "labels": labels},
+                })
+        if norm_steps:
+            return {
+                "title": str(parsed.get("title") or fallback_q or "Quick Explanation")[:60],
+                "steps": norm_steps,
+                "final_answer": str(parsed.get("final_answer") or "")[:140],
+            }
+
+    # Graceful fallback if model answered in plain text / markdown
+    paras = [p.strip() for p in re.split(r"\n{1,2}", raw) if p.strip()][:5]
+    if not paras:
+        paras = [raw or "Is point ko dhyaan se samjhiye."]
+    steps = []
+    for p in paras:
+        clean_p = re.sub(r"[`#*]+", "", p).strip()
+        steps.append({
+            "say": clean_p[:260],
+            "board_text": clean_p[:85],
+            "diagram": {"kind": "equation" if re.search(r"[=+\-*/^]", clean_p) else "flow", "lines": [clean_p[:68]], "labels": []},
+        })
+    return {
+        "title": (fallback_q or "Video Doubt")[:55],
+        "steps": steps,
+        "final_answer": steps[-1]["board_text"][:100] if steps else "",
+    }
+
+
+def ask_video_scratch_tutor(video_id, current_time, question_text, image_data="", ai_lang="auto", video_meta=None):
+    q_clean = (question_text or "").strip() or "Ye screen par jo chal raha hai use aasan tarike se samjhao."
+    video_data = None
+    if video_id and video_id != "__general__":
+        with _CACHE_LOCK:
+            cached = _VIDEO_CACHE.get(video_id)
+            if cached:
+                video_data = cached["data"]
+        if not video_data and video_meta:
+            video_data = video_meta
+
+    context_block = _build_ai_context(video_data, current_time)
+    lang_rule = {
+        "hinglish": "Use natural warm Hinglish (easy Hindi written in English letters, like a friendly Indian tutor speaking).",
+        "hindi": "Use very simple spoken Hindi (Devanagari) mixed with easy daily terms.",
+        "english": "Use very simple, warm spoken Indian English like a friendly teacher.",
+    }.get(ai_lang, "Use natural warm Hinglish (easy Hindi in English letters) unless the question is clearly pure English or Devanagari Hindi.")
+
+    tutor_prompt = (
+        "You are a warm, friendly human teacher explaining a student's doubt right over a paused video screen using a live scratchpad/blackboard.\n"
+        f"{lang_rule}\n"
+        f"Current video time: {format_ts(current_time)}.\n"
+        f"Student question: {q_clean}\n\n"
+        "Return ONLY valid JSON (no extra commentary) in this exact schema:\n"
+        "{\n"
+        '  "title": "Short 3-5 word topic",\n'
+        '  "steps": [\n'
+        "    {\n"
+        '      "say": "Natural conversational spoken sentence (1-2 short sentences, easy to speak aloud)",\n'
+        '      "board_text": "Crisp line written on scratchpad (max 65 chars)",\n'
+        '      "diagram": {\n'
+        '        "kind": "equation|formula|triangle|circle|axes|flow|highlight",\n'
+        '        "lines": ["short board line 1", "short board line 2"],\n'
+        '        "labels": ["short label 1", "short label 2"]\n'
+        "      }\n"
+        "    }\n"
+        "  ],\n"
+        '  "final_answer": "Short key takeaway or final result"\n'
+        "}\n"
+        "Use 3 to 4 crisp steps. Use readable symbols (×, ÷, √, ², π, →, =) — no raw LaTeX backslashes.\n\n"
+        f"--- VIDEO CONTEXT ---\n{context_block}"
+    )
+
+    used_model = ""
+    raw_reply = ""
+    has_img = bool(re.match(r"^data:image/(?:jpeg|jpg|png|webp);base64,.+$", image_data or "", re.S))
+
+    if has_img:
+        with _CACHE_LOCK:
+            ovh_ready = _AI_MODEL_COOLDOWN.get("ovh_vision", 0)
+        if time.time() >= ovh_ready:
+            for v_model in OVH_VISION_MODELS:
+                try:
+                    payload = {
+                        "model": v_model,
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": tutor_prompt + "\nNote: Student may have circled or underlined part of the video frame with red/yellow pen — focus especially on that marked area!"},
+                                {"type": "image_url", "image_url": {"url": image_data}},
+                            ],
+                        }],
+                        "max_tokens": 900,
+                        "temperature": 0.3,
+                    }
+                    req = urllib.request.Request(
+                        OVH_ENDPOINT,
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+                    )
+                    resp = urllib.request.urlopen(req, timeout=18)
+                    body = json.loads(resp.read().decode("utf-8", "ignore"))
+                    content = (body["choices"][0]["message"].get("content") or "").strip()
+                    if content:
+                        raw_reply = content
+                        used_model = v_model
+                        break
+                except urllib.error.HTTPError as e:
+                    if e.code == 429:
+                        with _CACHE_LOCK:
+                            _AI_MODEL_COOLDOWN["ovh_vision"] = time.time() + 45
+                        break
+                    continue
+                except Exception:
+                    continue
+
+    if not raw_reply:
+        msgs = [
+            {"role": "system", "content": "Return ONLY valid JSON for an interactive voice + whiteboard tutor."},
+            {"role": "user", "content": tutor_prompt},
+        ]
+        try:
+            raw_reply = _call_pollinations(msgs)
+            used_model = "pollinations-openai"
+        except Exception:
+            try:
+                raw_reply, mdl = _call_devtoolbox("Return ONLY valid JSON.", [{"role": "user", "content": tutor_prompt}])
+                used_model = mdl
+            except Exception:
+                res = ask_ai_assistant(video_id, current_time, [{"role": "user", "content": q_clean}], video_meta, ai_lang, "concise")
+                raw_reply = res.get("reply", "")
+                used_model = res.get("model", "fallback")
+
+    parsed = _parse_tutor_json(raw_reply, q_clean)
+    return {"ok": True, "model": used_model, **parsed}
+
+
 def _guard_secret():
     os.makedirs(GUARD_DIR, exist_ok=True)
     if os.path.isfile(GUARD_SECRET_FILE):
@@ -1946,6 +2186,21 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                 "description": details.get("description") or "",
                 "extras_ready": bool(details.get("extras_ready")),
             })
+
+        if path == "/api/tts":
+            txt = (qs.get("text", [""])[0] or "").strip()
+            lang = (qs.get("lang", ["auto"])[0] or "auto").strip().lower()
+            try:
+                audio_bytes = synthesize_human_voice(txt, lang)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(audio_bytes)))
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                self.wfile.write(audio_bytes)
+            except Exception as e:
+                self._send_json(503, {"error": str(e)})
+            return
 
         if path == "/api/captions":
             vid = (qs.get("id", [""])[0] or "").strip()
@@ -2212,6 +2467,33 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                             pass
                     _guard_save_index(uname, items)
             return self._send_json(200, {"ok": True})
+
+        if path == "/api/tts":
+            try:
+                txt = (body.get("text") or "").strip()
+                lang = (body.get("lang") or "auto").strip().lower()
+                audio_bytes = synthesize_human_voice(txt, lang)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(audio_bytes)))
+                self.end_headers()
+                self.wfile.write(audio_bytes)
+            except Exception as e:
+                self._send_json(503, {"error": str(e)})
+            return
+
+        if path == "/api/video-tutor":
+            try:
+                video_id = (body.get("videoId") or "").strip()
+                current_time = body.get("currentTime") or 0
+                question_text = (body.get("question") or "").strip()
+                image_data = body.get("imageData") or ""
+                ai_lang = (body.get("aiLang") or "auto").strip().lower()
+                video_meta = body.get("videoMeta")
+                res = ask_video_scratch_tutor(video_id, current_time, question_text, image_data, ai_lang, video_meta)
+                return self._send_json(200, res)
+            except Exception as e:
+                return self._send_json(500, {"error": str(e)})
 
         if path == "/api/solve-image":
             try:
