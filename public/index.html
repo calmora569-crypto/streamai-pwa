@@ -13,7 +13,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=13" />
+  <link rel="stylesheet" href="/styles.css?v=14" />
 </head>
 <body>
   <div class="app-shell">
@@ -509,6 +509,54 @@
               <button type="button" id="fastEmbedFallbackBtn" class="pill-btn accent-pill hidden" style="margin-top:6px;">⚡ Instant Play (Fast Mode)</button>
             </div>
 
+            <!-- Interactive Screen Mark Canvas + Hold-to-Ask AI Scratchpad Tutor -->
+            <canvas id="tutorMarkCanvas" class="tutor-mark-canvas hidden"></canvas>
+            <div id="tutorMarkToolbar" class="tutor-mark-toolbar hidden">
+              <span>Screen par circle/underline draw karein</span>
+              <button type="button" id="tutorMarkClearBtn" class="tutor-mini-btn">Clear</button>
+              <button type="button" id="tutorMarkDoneBtn" class="tutor-mini-btn accent">Done</button>
+            </div>
+
+            <div id="playerTutorFabWrap" class="tutor-fab-wrap">
+              <button type="button" id="toggleMarkFrameBtn" class="tutor-mini-btn" title="Screen par mark/circle karein">✏️</button>
+              <button type="button" id="holdAskBtn" class="tutor-hold-btn" title="Press &amp; hold karke bol kar poochein, ya tap karke likhein">🎙️ Hold to Ask</button>
+            </div>
+
+            <div id="tutorListeningBanner" class="tutor-listening-banner hidden">
+              <span class="tutor-pulse-dot"></span>
+              <span id="tutorListeningText">Bolna shuru karein... (ungli hold rakhein)</span>
+            </div>
+
+            <div id="tutorSlideOverlay" class="tutor-slide-overlay hidden" role="dialog" aria-label="AI Scratchpad Tutor">
+              <div class="tutor-slide-head">
+                <div class="tutor-head-left">
+                  <span class="tutor-badge">AI TUTOR</span>
+                  <strong id="tutorSlideTitle">Scratchpad Explanation</strong>
+                </div>
+                <div class="tutor-head-actions">
+                  <button type="button" id="tutorVoiceMuteBtn" class="tutor-mini-btn" title="Mute / Unmute Voice">🔊</button>
+                  <button type="button" id="tutorSlideCloseBtn" class="tutor-mini-btn" title="Close &amp; Resume">&times;</button>
+                </div>
+              </div>
+              <div class="tutor-board-wrap">
+                <canvas id="tutorBoardCanvas"></canvas>
+              </div>
+              <div id="tutorCaptionText" class="tutor-caption-box"></div>
+              <div class="tutor-slide-controls">
+                <div id="tutorStepChips" class="tutor-step-chips"></div>
+                <div class="tutor-ctrl-btns">
+                  <button type="button" id="tutorReplayBtn" class="tutor-mini-btn">↻ Replay</button>
+                  <button type="button" id="tutorResumeVideoBtn" class="tutor-mini-btn accent">▶ Video</button>
+                </div>
+              </div>
+              <form id="tutorAskForm" class="tutor-ask-form">
+                <input id="tutorAskInput" type="text" placeholder="Doubt likhein ya mic hold karein..." autocomplete="off" />
+                <button type="submit" id="tutorAskSendBtn" class="tutor-mini-btn accent">Ask</button>
+              </form>
+              <div id="tutorSlideModel" class="tutor-model-meta"></div>
+              <audio id="tutorVoiceAudio" preload="auto"></audio>
+            </div>
+
             <!-- Custom Player Toolbar (works inside Fullscreen too!) -->
             <div class="player-controls-bar" id="customControlsBar">
               <div class="controls-left">
@@ -674,7 +722,7 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=13"></script>
+  <script src="/app.js?v=14"></script>
   <script>
     if (!window.__STREAMAI_LOADED__) {
       (async function () {
