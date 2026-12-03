@@ -161,6 +161,7 @@
   const playerTapLayer = $("playerTapLayer");
   const playerLoader = $("playerLoader");
   const playerLoaderText = $("playerLoaderText");
+  const fastEmbedFallbackBtn = $("fastEmbedFallbackBtn");
   const customControlsBar = $("customControlsBar");
   const playPauseBtn = $("playPauseBtn");
   const rewBtn = $("rewBtn");
@@ -707,7 +708,25 @@
       .join("");
   }
 
+  const _prefetchedIds = new Set();
+  function prefetchVideos(ids) {
+    const fresh = [];
+    for (const id of ids || []) {
+      if (!id || String(id).startsWith("u_") || _prefetchedIds.has(id)) continue;
+      _prefetchedIds.add(id);
+      fresh.push(id);
+      if (fresh.length >= 3) break;
+    }
+    if (!fresh.length) return;
+    fetch(`/api/prefetch?ids=${encodeURIComponent(fresh.join(","))}`, { priority: "low" }).catch(() => {});
+  }
+
   function wireCardGridEvents(container, getItems, onRemove) {
+    container.addEventListener("pointerdown", (e) => {
+      if (e.target.closest(".js-save, .js-pl, .js-remove")) return;
+      const card = e.target.closest(".video-card");
+      if (card?.dataset?.id) prefetchVideos([card.dataset.id]);
+    }, { passive: true });
     container.addEventListener("click", (e) => {
       const saveBtn = e.target.closest(".js-save");
       if (saveBtn) {
@@ -792,6 +811,11 @@
       .join("");
   }
 
+  historyStrip.addEventListener("pointerdown", (e) => {
+    const card = e.target.closest(".history-card");
+    if (card?.dataset?.id) prefetchVideos([card.dataset.id]);
+  }, { passive: true });
+
   historyStrip.addEventListener("click", (e) => {
     const card = e.target.closest(".history-card");
     if (!card) return;
@@ -817,6 +841,7 @@
     state.feedItems = items || [];
     resultCount.textContent = items.length ? `${items.length} videos` : "";
     videoGrid.innerHTML = buildVideoCardsHTML(items, { emptyMsg: "No videos found. Try another search." });
+    prefetchVideos(state.feedItems.slice(0, 2).map((v) => v.id));
   }
 
   async function loadTrending(cat) {
@@ -1191,6 +1216,27 @@
     try { embedEl.src = ""; } catch {}
   }
 
+  let _fastFallbackTimer = null;
+  function clearFastFallbackOffer() {
+    clearTimeout(_fastFallbackTimer);
+    fastEmbedFallbackBtn.classList.add("hidden");
+  }
+  function scheduleFastFallbackOffer(vid) {
+    clearFastFallbackOffer();
+    if (!vid || String(vid).startsWith("u_")) return;
+    _fastFallbackTimer = setTimeout(() => {
+      if (state.activeTab === "watch" && state.playerMode === "direct" && state.currentVideo?.id === vid && !playerLoader.classList.contains("hidden")) {
+        fastEmbedFallbackBtn.classList.remove("hidden");
+      }
+    }, 2800);
+  }
+  fastEmbedFallbackBtn.addEventListener("click", () => {
+    if (!state.currentVideo?.id) return;
+    clearFastFallbackOffer();
+    applyPlayerMode("embed", state.currentVideo.id);
+    showToast("Instant Fast Mode active");
+  });
+
   function applyPlayerMode(mode, videoId) {
     state.playerMode = mode;
     if (mode === "direct") {
@@ -1307,23 +1353,101 @@
     applyPlayerMode(startMode, vid);
 
     const resumeSec = item.lastPos || 0;
+    const prefQSetting = state.settings.defaultQuality || "360";
+    const parallelFastStream = startMode === "direct" && !opts.prefetchedDetails && prefQSetting === "360";
     if (startMode === "direct") {
       pauseMedia();
-      videoEl.removeAttribute("src");
-      videoEl.load();
       videoEl.poster = item.thumbnail || (vid.startsWith("u_") ? "" : `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`);
-      qualitySelect.innerHTML = `<option value="360">Loading...</option>`;
-      playerLoader.classList.remove("hidden");
-      playerLoaderText.textContent = "Preparing ad-free stream...";
+      if (parallelFastStream) {
+        state.currentQuality = "360";
+        state.isDualTrack = false;
+        videoEl.muted = false;
+        audioEl.removeAttribute("src");
+        videoEl.playbackRate = Number(speedSelect.value) || 1;
+        qualitySelect.innerHTML = `<option value="360">360p (Fast)</option>`;
+        streamModeBadge.textContent = "Ad-Free Fast";
+        streamModeBadge.style.color = "#4ade80";
+        playerLoader.classList.remove("hidden");
+        playerLoaderText.textContent = "Connecting fast stream...";
+        scheduleFastFallbackOffer(vid);
+        videoEl.src = `/api/stream?id=${encodeURIComponent(vid)}&q=360`;
+        const onEarlyMeta = () => {
+          videoEl.removeEventListener("loadedmetadata", onEarlyMeta);
+          if (resumeSec > 1 && videoEl.duration && resumeSec < videoEl.duration - 2) {
+            videoEl.currentTime = resumeSec;
+          }
+          videoEl.play().catch(() => { playPauseBtn.textContent = "Play"; });
+        };
+        videoEl.addEventListener("loadedmetadata", onEarlyMeta);
+        videoEl.play().catch(() => {});
+      } else {
+        videoEl.removeAttribute("src");
+        videoEl.load();
+        qualitySelect.innerHTML = `<option value="360">Loading...</option>`;
+        playerLoader.classList.remove("hidden");
+        playerLoaderText.textContent = "Preparing ad-free stream...";
+        scheduleFastFallbackOffer(vid);
+      }
     }
 
     aiContextStatus.textContent = "Loading video context...";
     initWatchAiThread(vid, item.title, item.channel, item.thumbnail);
 
+    const applyExtrasToUI = (extraData) => {
+      if (!state.currentVideo || state.currentVideo.id !== vid) return;
+      state.currentVideo = { ...state.currentVideo, ...extraData };
+      if (extraData.qualities && extraData.qualities.length) {
+        const prevQ = qualitySelect.value;
+        qualitySelect.innerHTML = extraData.qualities
+          .map((q) => `<option value="${escapeHtml(q.value)}">${escapeHtml(q.label)}</option>`)
+          .join("");
+        if (extraData.qualities.some((q) => q.value === prevQ)) {
+          qualitySelect.value = prevQ;
+        }
+      }
+      if (extraData.chapters && extraData.chapters.length) {
+        chaptersList.classList.remove("hidden");
+        chaptersList.innerHTML = extraData.chapters
+          .map((c) => `<button type="button" class="chapter-pill" data-sec="${c.start}"><span>${escapeHtml(c.time_str)}</span>${escapeHtml(c.title)}</button>`)
+          .join("");
+      }
+      if (extraData.has_captions && !captionTrack.getAttribute("src")) {
+        captionTrack.src = `/api/captions?id=${encodeURIComponent(vid)}`;
+        if (videoEl.textTracks && videoEl.textTracks[0]) {
+          videoEl.textTracks[0].mode = state.captionsOn ? "showing" : "hidden";
+        }
+      }
+      if (extraData.description && watchDesc.textContent === "No description available.") {
+        watchDesc.textContent = extraData.description;
+      }
+      aiContextStatus.textContent =
+        extraData.transcript_count > 0
+          ? `Transcript ready (${extraData.caption_lang || "auto"}) • Ask anything`
+          : "Video metadata ready • Ask anything";
+      if (extraData.related && extraData.related.length) {
+        renderRelated(extraData.related);
+      } else if (extraData.extras_ready) {
+        renderRelated([]);
+      }
+    };
+
+    const loadVideoExtras = async (attempt = 0) => {
+      try {
+        const er = await fetch(`/api/video-extras?id=${encodeURIComponent(vid)}`);
+        if (!er.ok) return;
+        const ex = await er.json();
+        if (!state.currentVideo || state.currentVideo.id !== vid) return;
+        applyExtrasToUI(ex);
+        if (!ex.extras_ready && attempt < 2) {
+          setTimeout(() => loadVideoExtras(attempt + 1), 2200);
+        }
+      } catch {}
+    };
+
     try {
       let details = opts.prefetchedDetails;
       if (!details) {
-        const res = await fetch(`/api/video?id=${encodeURIComponent(vid)}`);
+        const res = await fetch(`/api/video?id=${encodeURIComponent(vid)}&fast=1`);
         details = await res.json();
         if (!state.currentVideo || state.currentVideo.id !== vid) return;
         if (details.error) throw new Error(details.error);
@@ -1360,11 +1484,17 @@
           .map((q) => `<option value="${escapeHtml(q.value)}">${escapeHtml(q.label)}</option>`)
           .join("");
 
-        const prefQ = state.settings.defaultQuality;
-        const chosenQ = qs.some((q) => q.value === prefQ) ? prefQ : (details.default_quality || qs[0].value);
+        const chosenQ = qs.some((q) => q.value === prefQSetting) ? prefQSetting : (details.default_quality || qs[0].value);
         qualitySelect.value = chosenQ;
-        captionTrack.src = `/api/captions?id=${encodeURIComponent(vid)}`;
-        loadStreamQuality(vid, chosenQ, resumeSec, true);
+        if (details.has_captions) {
+          captionTrack.src = `/api/captions?id=${encodeURIComponent(vid)}`;
+        }
+        // Keep parallel 360p stream running uninterrupted if it already started!
+        if (!(parallelFastStream && chosenQ === "360")) {
+          loadStreamQuality(vid, chosenQ, resumeSec, true);
+        } else {
+          streamModeBadge.textContent = "Ad-Free 360p";
+        }
       } else if (!details.has_direct_stream && startMode === "direct") {
         applyPlayerMode("embed", vid);
         showToast("Switched to clean embed for this video");
@@ -1374,12 +1504,11 @@
         videoEl.textTracks[0].mode = state.captionsOn ? "showing" : "hidden";
       }
 
-      aiContextStatus.textContent =
-        details.transcript_count > 0
-          ? `Transcript ready (${details.caption_lang || "auto"}) • Ask anything`
-          : "Video metadata ready • Ask anything";
-
-      renderRelated(details.related || []);
+      if (details.extras_ready || details.is_external_url) {
+        applyExtrasToUI(details);
+      } else {
+        loadVideoExtras(0);
+      }
     } catch {
       if (state.currentVideo && state.currentVideo.id === vid) {
         aiContextStatus.textContent = "Metadata mode • Ask anything";
@@ -1431,6 +1560,7 @@
       relatedList.innerHTML = `<p class="muted-meta">No related videos found.</p>`;
       return;
     }
+    prefetchVideos([items[0].id]);
     relatedList.innerHTML = items
       .map(
         (v) => `
@@ -1449,6 +1579,11 @@
       .join("");
   }
 
+  relatedList.addEventListener("pointerdown", (e) => {
+    const card = e.target.closest(".related-card");
+    if (card?.dataset?.id) prefetchVideos([card.dataset.id]);
+  }, { passive: true });
+
   relatedList.addEventListener("click", (e) => {
     const card = e.target.closest(".related-card");
     if (!card || !state.currentVideo?.related) return;
@@ -1464,9 +1599,10 @@
       if (state.isDualTrack) audioEl.pause();
     }
   });
-  videoEl.addEventListener("canplay", () => playerLoader.classList.add("hidden"));
+  videoEl.addEventListener("canplay", () => { playerLoader.classList.add("hidden"); clearFastFallbackOffer(); });
   videoEl.addEventListener("playing", () => {
     playerLoader.classList.add("hidden");
+    clearFastFallbackOffer();
     playPauseBtn.textContent = "Pause";
     if (state.isDualTrack) {
       if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.25) {
