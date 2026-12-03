@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#090b10" />
+  <meta name="description" content="StreamAI - Ad-Free YouTube Search, HD Streaming, Playlists, History & Free AI Assistant PWA" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>StreamAI — Ad-Free Video &amp; AI</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css?v=9" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="backBtn" class="icon-btn hidden" aria-label="Back" title="Back">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <a href="/" id="brandBtn" class="brand" title="StreamAI Home">
+          <span class="brand-logo">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5-11-6.5z"/></svg>
+          </span>
+          <span class="brand-text">Stream<span class="brand-ai">AI</span></span>
+          <span class="adfree-badge">AD-FREE</span>
+        </a>
+      </div>
+
+      <form id="searchForm" class="search-form" autocomplete="off">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          <input id="searchInput" type="search" placeholder="Search YouTube videos..." enterkeyhint="search" />
+          <button type="button" id="clearSearchBtn" class="clear-btn hidden" aria-label="Clear search">&times;</button>
+          <button type="button" id="voiceBtn" class="voice-btn hidden" aria-label="Voice search" title="Voice search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0014 0M12 17v5M8 22h8"/></svg>
+          </button>
+        </div>
+        <button type="submit" class="search-submit">Search</button>
+      </form>
+
+      <div class="topbar-right">
+        <button id="installBtn" class="install-btn hidden" title="Install PWA App">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
+          <span>Install</span>
+        </button>
+        <button id="settingsIconBtn" class="icon-btn" aria-label="Settings & About" title="Settings &amp; About">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- App Navigation Bar -->
+    <nav class="app-nav" id="appNav">
+      <button class="nav-tab active" data-tab="browse">Home</button>
+      <button class="nav-tab" data-tab="library">Saved &amp; Playlists</button>
+      <button class="nav-tab" data-tab="history">Watch &amp; Chat History</button>
+      <button class="nav-tab" data-tab="guard">Guard Cam</button>
+      <button class="nav-tab" data-tab="settings">Settings &amp; About</button>
+    </nav>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- 1. Browse / Search View -->
+      <section id="browseView" class="browse-view">
+        <form id="urlForm" class="url-stream-bar" autocomplete="off">
+          <div class="url-input-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71"/></svg>
+            <input id="urlInput" type="url" placeholder="Paste any video URL (YouTube, Instagram, X, Facebook, MP4...)" />
+          </div>
+          <div class="url-actions">
+            <button type="submit" id="streamUrlBtn" class="search-submit">Stream</button>
+            <button type="button" id="downloadUrlBtn" class="pill-btn accent-pill url-dl-btn">Download</button>
+          </div>
+        </form>
+
+        <div class="chips-bar" id="categoryChips">
+          <button class="chip active" data-cat="trending">Trending</button>
+          <button class="chip" data-cat="hindi">Hindi</button>
+          <button class="chip" data-cat="coding">Coding</button>
+          <button class="chip" data-cat="tech">Tech</button>
+          <button class="chip" data-cat="music">Music</button>
+          <button class="chip" data-cat="podcasts">Podcasts</button>
+          <button class="chip" data-cat="science">Science</button>
+          <button class="chip" data-cat="gaming">Gaming</button>
+        </div>
+
+        <div id="historySection" class="history-section hidden">
+          <div class="section-header">
+            <h2>Continue Watching</h2>
+            <button id="seeAllHistoryBtn" class="text-btn">View All</button>
+          </div>
+          <div id="historyStrip" class="history-strip"></div>
+        </div>
+
+        <div class="section-header">
+          <h2 id="feedHeading">Trending Videos</h2>
+          <span id="resultCount" class="muted-meta"></span>
+        </div>
+
+        <div id="videoGrid" class="video-grid"></div>
+      </section>
+
+      <!-- 2. Saved Videos & Playlists View -->
+      <section id="libraryView" class="library-view hidden">
+        <div class="subtabs">
+          <button class="subtab active" data-libtab="saved">Saved Videos (<span id="savedCount">0</span>)</button>
+          <button class="subtab" data-libtab="playlists">Playlists (<span id="playlistCount">0</span>)</button>
+        </div>
+
+        <div id="savedTabPane">
+          <div class="section-header">
+            <h2>Saved Videos</h2>
+          </div>
+          <div id="savedGrid" class="video-grid"></div>
+        </div>
+
+        <div id="playlistsTabPane" class="hidden">
+          <div class="section-header">
+            <h2>My Playlists</h2>
+            <button id="createPlaylistTopBtn" class="pill-btn accent-pill">+ New Playlist</button>
+          </div>
+          <div id="playlistsContainer" class="playlists-grid"></div>
+          <div id="playlistDetailPane" class="playlist-detail hidden">
+            <div class="section-header">
+              <div class="playlist-detail-title-wrap">
+                <button id="backToPlaylistsBtn" class="pill-btn">&larr; All Playlists</button>
+                <h2 id="activePlaylistName">Playlist</h2>
+              </div>
+              <div class="playlist-detail-actions">
+                <button id="playAllPlaylistBtn" class="search-submit">Play All</button>
+                <button id="deletePlaylistBtn" class="pill-btn danger-btn">Delete</button>
+              </div>
+            </div>
+            <div id="playlistVideosGrid" class="video-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Watch History & AI Chat History View -->
+      <section id="historyView" class="history-view hidden">
+        <div class="subtabs">
+          <button class="subtab active" data-histtab="watch">Watch History (<span id="watchHistCount">0</span>)</button>
+          <button class="subtab" data-histtab="chats">AI Chat History (<span id="chatHistCount">0</span>)</button>
+        </div>
+
+        <div id="watchHistPane">
+          <div class="section-header">
+            <h2>Watch History</h2>
+            <button id="clearWatchHistBtn" class="text-btn danger-text">Clear Watch History</button>
+          </div>
+          <div id="watchHistGrid" class="video-grid"></div>
+        </div>
+
+        <div id="chatHistPane" class="hidden">
+          <div class="section-header">
+            <h2>AI Chat History</h2>
+            <div class="chat-hist-actions">
+              <button id="openGeneralAiBtn" class="pill-btn accent-pill">+ General AI Chat</button>
+              <button id="clearChatHistBtn" class="text-btn danger-text">Clear Chats</button>
+            </div>
+          </div>
+          <div id="chatHistList" class="chat-history-list"></div>
+
+          <!-- Standalone General AI Drawer when opened -->
+          <div id="generalAiBox" class="ai-panel hidden" style="margin-top: 14px;">
+            <div class="ai-header">
+              <div class="ai-title-wrap">
+                <span class="ai-sparkle">&#10024;</span>
+                <div>
+                  <h3>General AI Assistant</h3>
+                  <p class="ai-sub">Ask anything (Coding, GK, Hindi/Hinglish, Study...)</p>
+                </div>
+              </div>
+              <button id="closeGeneralAiBtn" class="text-btn">Close</button>
+            </div>
+            <div id="generalAiMessages" class="ai-messages"></div>
+            <form id="generalAiForm" class="ai-input-row">
+              <input id="generalAiInput" type="text" placeholder="Kuch bhi poochein..." autocomplete="off" />
+              <button type="submit" id="generalAiSendBtn" class="ai-send-btn">Ask AI</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. Guard Cam (Human Detection + Black Screen Guard + Cloud Vault) -->
+      <section id="guardView" class="guard-view hidden">
+        <!-- Auth Card when not logged in -->
+        <div id="guardAuthCard" class="settings-card guard-auth-card">
+          <h2>Guard Cam Account (Multi-Device Vault)</h2>
+          <p class="muted-meta" style="margin-bottom:12px;">
+            Username aur password se account banayein ya login karein. Human detect hone par capture ki gayi images isi account par upload hongi — aur kisi bhi doosre device mein yahi username &amp; password login karke aap saari images dekh sakte hain.
+          </p>
+          <form id="guardAuthForm" class="guard-auth-form">
+            <input id="guardUsernameInput" type="text" placeholder="Username (e.g. praveen_cam)" minlength="3" maxlength="32" required />
+            <input id="guardPasswordInput" type="password" placeholder="Password (min 4 chars)" minlength="4" required />
+            <div class="guard-auth-actions">
+              <button type="submit" id="guardLoginBtn" class="search-submit">Login</button>
+              <button type="button" id="guardRegisterBtn" class="pill-btn accent-pill">Create Account</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Logged-in Guard Dashboard -->
+        <div id="guardDashboard" class="hidden">
+          <div class="account-scope-bar">
+            <span>Guard Vault Account: <strong id="guardActiveUser"></strong></span>
+            <div class="guard-top-btns">
+              <button id="guardRefreshBtn" class="pill-btn">Refresh Photos</button>
+              <button id="guardLogoutBtn" class="pill-btn danger-btn">Logout</button>
+            </div>
+          </div>
+
+          <div class="guard-layout">
+            <!-- Camera & AI Detector Card -->
+            <div class="settings-card">
+              <div class="section-header" style="margin-top:0;">
+                <h2>Human Detection Camera</h2>
+                <span id="guardStatusBadge" class="stream-badge">Idle</span>
+              </div>
+
+              <div class="guard-preview-wrap">
+                <video id="guardVideo" autoplay playsinline muted></video>
+                <canvas id="guardOverlayCanvas"></canvas>
+                <canvas id="guardCaptureCanvas" class="hidden"></canvas>
+              </div>
+              <p id="guardStatusText" class="muted-meta" style="margin:8px 0 12px;">Camera band hai. Start dabayein.</p>
+
+              <div class="guard-controls-grid">
+                <label class="guard-field">
+                  <span>Camera</span>
+                  <select id="guardCameraSelect" class="setting-select">
+                    <option value="environment">Back Camera</option>
+                    <option value="user">Front Camera</option>
+                  </select>
+                </label>
+                <label class="guard-field">
+                  <span>AI Sensitivity</span>
+                  <select id="guardConfSelect" class="setting-select">
+                    <option value="0.50">High (50%+)</option>
+                    <option value="0.65" selected>Balanced (65%+)</option>
+                    <option value="0.80">Strict (80%+)</option>
+                  </select>
+                </label>
+                <label class="guard-field">
+                  <span>Upload Cooldown</span>
+                  <select id="guardCooldownSelect" class="setting-select">
+                    <option value="5000">5 sec</option>
+                    <option value="10000" selected>10 sec</option>
+                    <option value="20000">20 sec</option>
+                    <option value="30000">30 sec</option>
+                  </select>
+                </label>
+                <label class="guard-field">
+                  <span>Unlock PIN (Optional)</span>
+                  <input id="guardPinInput" type="password" inputmode="numeric" maxlength="6" placeholder="e.g. 1234" class="setting-select" />
+                </label>
+              </div>
+
+              <div class="guard-action-row">
+                <button id="guardStartBtn" class="search-submit">Start Detection</button>
+                <button id="guardBlackModeBtn" class="pill-btn accent-pill" disabled>Black Screen Guard</button>
+                <button id="guardTestCaptureBtn" class="pill-btn" disabled>Test Capture</button>
+              </div>
+              <p class="muted-meta" style="margin-top:10px;font-size:0.76rem;">
+                Black Screen Guard ON hone par screen kaali rahegi aur Wake Lock phone ko lock hone se rokega. Screen dubara ON karne ke liye kaali screen par <strong>Double-Tap</strong> ya <strong>2 second Hold</strong> karein. (Power button se phone lock karne par browser camera rok deta hai.)
+              </p>
+            </div>
+
+            <!-- Captured Images Vault -->
+            <div class="settings-card">
+              <div class="section-header" style="margin-top:0;">
+                <h2>Captured Images (<span id="guardCapCount">0</span>)</h2>
+                <div class="guard-top-btns">
+                  <label class="guard-autorefresh-label">
+                    <input id="guardAutoRefreshToggle" type="checkbox" checked />
+                    <span>Auto-Sync</span>
+                  </label>
+                  <button id="guardClearAllBtn" class="text-btn danger-text">Clear All</button>
+                </div>
+              </div>
+              <div id="guardGalleryGrid" class="guard-gallery-grid"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Settings & About App View -->
+      <section id="settingsView" class="settings-view hidden">
+        <div class="settings-grid">
+          <div class="settings-card">
+            <h2>Player &amp; Streaming Settings</h2>
+            <div class="setting-row">
+              <div>
+                <strong>Default Video Quality</strong>
+                <p>HD options (720p/1080p) use synced ad-free streaming</p>
+              </div>
+              <select id="setDefaultQuality" class="setting-select">
+                <option value="360">360p (Fast Combined)</option>
+                <option value="480">480p (SD)</option>
+                <option value="720">720p HD</option>
+                <option value="1080">1080p Full HD</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Default Player Mode</strong>
+                <p>Direct MP4 avoids YouTube ads completely</p>
+              </div>
+              <select id="setPlayerMode" class="setting-select">
+                <option value="direct">Ad-Free Direct</option>
+                <option value="embed">Clean Embed</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Default Playback Speed</strong>
+                <p>Speed applied automatically to videos</p>
+              </div>
+              <select id="setDefaultSpeed" class="setting-select">
+                <option value="0.75">0.75x</option>
+                <option value="1">1x (Normal)</option>
+                <option value="1.25">1.25x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2x</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Auto-Enable Captions (CC)</strong>
+                <p>Show subtitles automatically when available</p>
+              </div>
+              <input id="setAutoCaptions" type="checkbox" class="toggle-switch" />
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>Autoplay Next Video</strong>
+                <p>Automatically play next playlist or related video</p>
+              </div>
+              <input id="setAutoplayNext" type="checkbox" class="toggle-switch" />
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <h2>AI Assistant &amp; Data</h2>
+            <div class="setting-row">
+              <div>
+                <strong>AI Reply Language</strong>
+                <p>Preferred language for StreamAI Assistant</p>
+              </div>
+              <select id="setAiLang" class="setting-select">
+                <option value="auto">Auto (Match My Language)</option>
+                <option value="hinglish">Hinglish</option>
+                <option value="hindi">Hindi</option>
+                <option value="english">English</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <strong>AI Response Style</strong>
+                <p>Concise answers are faster to read</p>
+              </div>
+              <select id="setAiStyle" class="setting-select">
+                <option value="concise">Fast &amp; Concise</option>
+                <option value="detailed">Detailed</option>
+              </select>
+            </div>
+            <div class="setting-actions-wrap">
+              <a href="/api/download-project" download="streamai-pwa.zip" class="pill-btn accent-pill" style="text-decoration:none;">Download App Files (.zip)</a>
+              <button id="exportDataBtn" class="pill-btn">Export Backup (JSON)</button>
+              <button id="setClearWatchBtn" class="pill-btn danger-btn">Clear Watch History</button>
+              <button id="setClearChatsBtn" class="pill-btn danger-btn">Clear AI Chat History</button>
+              <button id="setClearLibraryBtn" class="pill-btn danger-btn">Clear Saved &amp; Playlists</button>
+            </div>
+          </div>
+
+          <!-- About App Card with PRAVEEN KUMAR Signature -->
+          <div class="settings-card about-card">
+            <div class="about-top">
+              <span class="brand-logo about-logo">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5-11-6.5z"/></svg>
+              </span>
+              <div>
+                <h2>App ke Baare Me (About StreamAI)</h2>
+                <p class="muted-meta">Version 2.0 • Progressive Web App (PWA)</p>
+              </div>
+            </div>
+            <p class="about-desc">
+              <strong>StreamAI</strong> ek ad-free, fast aur smart video streaming PWA app hai. Isme aap bina ads ke YouTube videos search aur play kar sakte hain, 144p se 1080p tak quality change kar sakte hain, fullscreen streaming ka maza le sakte hain, videos aur playlists save kar sakte hain, aur player ke theek neeche built-in free AI Assistant se video ya kisi bhi topic par sawaal pooch sakte hain — bina kisi API key ke.
+            </p>
+            <ul class="about-features">
+              <li>Ad-Free Direct Video Streaming (144p – 1080p HD) &amp; Fullscreen Mode</li>
+              <li>Context-Aware Free AI Video Assistant + Persistent Chat History</li>
+              <li>Watch History, Saved Videos &amp; Custom Playlists</li>
+            </ul>
+
+            <div class="signature-box">
+              <span class="sig-label">Created &amp; Signed By</span>
+              <svg class="sig-svg" viewBox="0 0 260 56" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path d="M18 42C24 18 32 10 40 16C46 21 30 32 22 30C34 28 46 22 58 29C64 33 68 24 76 26C84 28 88 34 98 25C105 18 114 28 122 27C134 25 142 18 152 28C160 35 170 21 182 26C194 31 206 20 220 27C230 32 240 24 248 26" stroke="url(#sigGrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M16 48C78 44 166 43 244 46" stroke="rgba(196,181,253,0.45)" stroke-width="1.4" stroke-linecap="round"/>
+                <defs>
+                  <linearGradient id="sigGrad" x1="16" y1="12" x2="248" y2="42" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#ff3b5c"/>
+                    <stop offset="0.55" stop-color="#ff8a5c"/>
+                    <stop offset="1" stop-color="#a78bfa"/>
+                  </linearGradient>
+                </defs>
+              </svg>
+              <div class="sig-name">PRAVEEN KUMAR</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Watch View (In-App Player + Fullscreen + Quality + AI Below + Related) -->
+      <section id="watchView" class="watch-view hidden">
+        <div class="watch-primary">
+          <!-- Custom App Player Container (Fullscreen target) -->
+          <div class="player-frame" id="playerFrame">
+            <video id="videoPlayer" playsinline preload="metadata" controlsList="nodownload" crossorigin="anonymous">
+              <track id="captionTrack" kind="subtitles" srclang="en" label="Captions" />
+            </video>
+            <audio id="audioPlayer" preload="metadata" crossorigin="anonymous"></audio>
+
+            <!-- Fallback Clean No-Cookie Embed if direct stream is unavailable -->
+            <iframe id="embedFallback" class="embed-fallback hidden" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
+
+            <!-- Double-tap / tap overlay for fullscreen controls visibility -->
+            <div id="playerTapLayer" class="player-tap-layer"></div>
+
+            <div id="playerLoader" class="player-loader hidden">
+              <div class="spinner"></div>
+              <span id="playerLoaderText">Loading ad-free stream...</span>
+            </div>
+
+            <!-- Custom Player Toolbar (works inside Fullscreen too!) -->
+            <div class="player-controls-bar" id="customControlsBar">
+              <div class="controls-left">
+                <button id="playPauseBtn" class="ctrl-btn" title="Play / Pause">Play</button>
+                <button id="rewBtn" class="ctrl-btn" title="Back 10s">-10s</button>
+                <button id="fwdBtn" class="ctrl-btn" title="Forward 10s">+10s</button>
+                <span id="timeDisplay" class="time-display">00:00 / 00:00</span>
+              </div>
+              <div class="controls-center">
+                <input id="seekSlider" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek video" />
+              </div>
+              <div class="controls-right">
+                <select id="qualitySelect" class="ctrl-select" title="Video Quality">
+                  <option value="360">360p</option>
+                </select>
+                <select id="speedSelect" class="ctrl-select" title="Playback speed">
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                  <option value="2">2x</option>
+                </select>
+                <button id="ccBtn" class="ctrl-btn" title="Toggle Captions">CC</button>
+                <button id="pipBtn" class="ctrl-btn" title="Picture in Picture">PiP</button>
+                <button id="theaterBtn" class="ctrl-btn" title="Theater Mode">Wide</button>
+                <button id="modeToggleBtn" class="ctrl-btn" title="Switch Player Mode">Embed</button>
+                <button id="fsBtn" class="ctrl-btn active-outline" title="Fullscreen Streaming">Full</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Video Meta, Save, Playlist & Description -->
+          <div class="video-info-card">
+            <div class="video-title-row">
+              <h1 id="watchTitle">Loading video...</h1>
+              <span id="streamModeBadge" class="stream-badge">Ad-Free Direct</span>
+            </div>
+            <div class="video-meta-row">
+              <div class="channel-meta">
+                <span id="watchChannel" class="channel-name"></span>
+                <span id="watchStats" class="watch-stats"></span>
+              </div>
+              <div class="quick-meta-actions">
+                <button id="watchDownloadBtn" class="pill-btn accent-pill">Download</button>
+                <button id="saveVideoBtn" class="pill-btn">Save Video</button>
+                <button id="addPlaylistBtn" class="pill-btn">+ Playlist</button>
+                <button id="toggleDescBtn" class="pill-btn">Details &amp; Chapters</button>
+              </div>
+            </div>
+
+            <div id="descPanel" class="desc-panel hidden">
+              <div id="chaptersList" class="chapters-list hidden"></div>
+              <pre id="watchDesc" class="watch-desc"></pre>
+            </div>
+          </div>
+
+          <!-- AI Assistant Right Below the Video -->
+          <div class="ai-panel" id="aiPanel">
+            <div class="ai-header">
+              <div class="ai-title-wrap">
+                <span class="ai-sparkle">&#10024;</span>
+                <div>
+                  <h3>StreamAI Assistant</h3>
+                  <p id="aiContextStatus" class="ai-sub">Loading video context...</p>
+                </div>
+              </div>
+              <div class="ai-header-actions">
+                <span id="aiTimePill" class="ai-time-pill">@ 00:00</span>
+                <button id="clearAiBtn" class="text-btn" title="Reset chat">New Chat</button>
+              </div>
+            </div>
+
+            <div class="ai-prompts" id="aiQuickPrompts">
+              <button class="ai-chip" data-prompt="Is video ka short summary aur key points do.">Summarize Video</button>
+              <button class="ai-chip" data-prompt="Abhi jahan video chal rahi hai wahan kya samjhaya ja raha hai?">Explain Current Part</button>
+              <button class="ai-chip" data-prompt="Is video ke important timestamps aur topics list karo.">Key Timestamps</button>
+              <button class="ai-chip" data-prompt="Is video ko simple Hinglish me samjhao.">Hinglish me Samjhao</button>
+            </div>
+
+            <div id="aiMessages" class="ai-messages"></div>
+
+            <form id="aiForm" class="ai-input-row">
+              <input id="aiInput" type="text" placeholder="Is video ke baare me ya kuch bhi poochein..." autocomplete="off" />
+              <button type="submit" id="aiSendBtn" class="ai-send-btn">Ask AI</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- Related Videos / Playlist Queue Sidebar -->
+        <aside class="watch-secondary">
+          <div id="playlistQueueBox" class="hidden">
+            <div class="section-header">
+              <h2 id="queueHeading">Playlist Queue</h2>
+              <button id="exitQueueBtn" class="text-btn">Clear Queue</button>
+            </div>
+            <div id="queueList" class="related-list" style="margin-bottom: 18px;"></div>
+          </div>
+
+          <div class="section-header">
+            <h2>Up Next</h2>
+          </div>
+          <div id="relatedList" class="related-list"></div>
+        </aside>
+      </section>
+    </main>
+  </div>
+
+  <!-- Playlist Picker Modal -->
+  <div id="playlistModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Save to Playlist</h3>
+        <button id="closePlaylistModalBtn" class="clear-btn">&times;</button>
+      </div>
+      <div id="modalPlaylistList" class="modal-playlist-list"></div>
+      <form id="newPlaylistForm" class="modal-new-form">
+        <input id="newPlaylistInput" type="text" placeholder="New playlist name..." maxlength="40" required />
+        <button type="submit" class="search-submit">Create</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Download Options Modal -->
+  <div id="downloadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Download Video / Audio</h3>
+        <button id="closeDownloadModalBtn" class="clear-btn">&times;</button>
+      </div>
+      <p id="downloadModalTitle" class="muted-meta" style="margin-bottom: 10px;"></p>
+      <div id="downloadOptionsList" class="modal-playlist-list"></div>
+    </div>
+  </div>
+
+  <!-- Black Screen Guard Fullscreen Overlay -->
+  <div id="blackGuardOverlay" class="black-guard-overlay hidden">
+    <div id="blackGuardHint" class="black-guard-hint">
+      Black Screen Guard Active &bull; Double-tap or hold 2s to wake screen
+    </div>
+    <div id="blackGuardPinBox" class="black-guard-pin-box hidden">
+      <h3>Enter Unlock PIN</h3>
+      <input id="blackGuardPinVerifyInput" type="password" inputmode="numeric" maxlength="6" placeholder="PIN" />
+      <div class="guard-auth-actions">
+        <button id="blackGuardPinSubmitBtn" class="search-submit">Unlock</button>
+        <button id="blackGuardPinCancelBtn" class="pill-btn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Guard Captured Image Preview Modal -->
+  <div id="guardImageModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width: 560px;">
+      <div class="modal-header">
+        <h3 id="guardImgModalTitle">Captured Image</h3>
+        <button id="closeGuardImgModalBtn" class="clear-btn">&times;</button>
+      </div>
+      <img id="guardImgModalPreview" src="" alt="Captured human" style="width:100%;border-radius:10px;margin-bottom:10px;" />
+      <div class="guard-top-btns" style="justify-content:space-between;">
+        <span id="guardImgModalMeta" class="muted-meta"></span>
+        <a id="guardImgModalDownload" href="#" download="capture.jpg" class="pill-btn accent-pill" style="text-decoration:none;">Download Photo</a>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js?v=9"></script>
+  <script>
+    if (!window.__STREAMAI_LOADED__) {
+      (async function () {
+        try {
+          if ("caches" in window) {
+            const ks = await caches.keys();
+            await Promise.all(ks.map((k) => caches.delete(k)));
+          }
+          if ("serviceWorker" in navigator) {
+            const regs = await navigator.serviceWorker.getRegistrations();
+            await Promise.all(regs.map((r) => r.unregister()));
+          }
+        } catch {}
+        if (!sessionStorage.getItem("streamai_reloaded")) {
+          sessionStorage.setItem("streamai_reloaded", "1");
+          location.reload();
+        }
+      })();
+    }
+  </script>
+</body>
+</html>
