@@ -298,6 +298,34 @@
   const solverYtQueryInput = $("solverYtQueryInput");
   const solverYtReSearchBtn = $("solverYtReSearchBtn");
   const solverVideoGrid = $("solverVideoGrid");
+  const solverModeTabs = $("solverModeTabs");
+  const solverYtCountBadge = $("solverYtCountBadge");
+  const solverTeacherCard = $("solverTeacherCard");
+  const solverAnswerCard = $("solverAnswerCard");
+  const solverYtCard = $("solverYtCard");
+  const solverTeacherFrame = $("solverTeacherFrame");
+  const solverTeacherAvatarPill = $("solverTeacherAvatarPill");
+  const solverTeacherTitle = $("solverTeacherTitle");
+  const solverTeacherSpeedSelect = $("solverTeacherSpeedSelect");
+  const solverTeacherCanvas = $("solverTeacherCanvas");
+  const solverTeacherMarkCanvas = $("solverTeacherMarkCanvas");
+  const solverTeacherListenBanner = $("solverTeacherListenBanner");
+  const solverTeacherListenText = $("solverTeacherListenText");
+  const solverTeacherCaption = $("solverTeacherCaption");
+  const solverTeacherPlayBtn = $("solverTeacherPlayBtn");
+  const solverTeacherPrevBtn = $("solverTeacherPrevBtn");
+  const solverTeacherNextBtn = $("solverTeacherNextBtn");
+  const solverTeacherProgressBar = $("solverTeacherProgressBar");
+  const solverTeacherMarkBtn = $("solverTeacherMarkBtn");
+  const solverTeacherHoldBtn = $("solverTeacherHoldBtn");
+  const solverTeacherMuteBtn = $("solverTeacherMuteBtn");
+  const solverTeacherFsBtn = $("solverTeacherFsBtn");
+  const solverTeacherStepsRow = $("solverTeacherStepsRow");
+  const solverTeacherAudio = $("solverTeacherAudio");
+  const solverQuickDoubts = $("solverQuickDoubts");
+  const solverTeacherDoubtForm = $("solverTeacherDoubtForm");
+  const solverTeacherDoubtInput = $("solverTeacherDoubtInput");
+  const solverTeacherDoubtBtn = $("solverTeacherDoubtBtn");
   const toastEl = $("toast");
 
   function showToast(msg) {
@@ -556,6 +584,9 @@
     if (tabName !== "watch") {
       pauseMedia();
       if (pushHash && location.hash) history.pushState(null, "", "/");
+    }
+    if (tabName !== "solver" && typeof stopSolverTeacher === "function") {
+      stopSolverTeacher();
     }
     if (tabName === "library") renderLibraryView();
     if (tabName === "history") renderHistoryView();
@@ -3094,8 +3125,481 @@
     videos: [],
     doubts: [],
     busy: false,
-    doubtBusy: false
+    doubtBusy: false,
+    lesson: { title: "AI Teacher", steps: [], final_answer: "" },
+    activeStep: 0,
+    playing: false,
+    muted: false,
+    runId: 0,
+    animId: 0,
+    markMode: false,
+    hasMarks: false,
+    holding: false,
+    holdStart: 0,
+    recog: null,
+    spokenText: ""
   };
+
+  function setSolverModeTab(mode) {
+    solverModeTabs.querySelectorAll(".chip").forEach((b) => b.classList.toggle("active", b.dataset.smode === mode));
+    solverTeacherCard.classList.toggle("hidden", mode !== "all" && mode !== "video");
+    solverAnswerCard.classList.toggle("hidden", mode !== "all" && mode !== "text");
+    solverYtCard.classList.toggle("hidden", mode !== "all" && mode !== "yt");
+    if (mode === "all" || mode === "video") {
+      drawSolverTeacherBoard(solver.activeStep, 1);
+    }
+  }
+  solverModeTabs.addEventListener("click", (e) => {
+    const btn = e.target.closest(".chip");
+    if (btn?.dataset?.smode) setSolverModeTab(btn.dataset.smode);
+  });
+
+  function stopSolverTeacherVoiceOnly() {
+    solver.runId++;
+    cancelAnimationFrame(solver.animId);
+    solver.playing = false;
+    solverTeacherPlayBtn.textContent = "▶ Play";
+    solverTeacherAvatarPill.classList.remove("speaking");
+    try {
+      solverTeacherAudio.pause();
+      solverTeacherAudio.removeAttribute("src");
+    } catch {}
+    try {
+      if (window.speechSynthesis) window.speechSynthesis.cancel();
+    } catch {}
+  }
+
+  function stopSolverTeacher() {
+    stopSolverTeacherVoiceOnly();
+    solverTeacherListenBanner.classList.add("hidden");
+    solverTeacherHoldBtn.classList.remove("listening");
+    solver.markMode = false;
+    solverTeacherMarkCanvas.classList.add("hidden");
+    solverTeacherMarkBtn.classList.remove("active");
+  }
+
+  function clearSolverBoardMarks() {
+    solver.hasMarks = false;
+    try {
+      const ctx = solverTeacherMarkCanvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, solverTeacherMarkCanvas.width, solverTeacherMarkCanvas.height);
+    } catch {}
+  }
+
+  function drawSolverTeacherBoard(activeIdx, progress) {
+    const parent = solverTeacherCanvas.parentElement;
+    if (!parent) return;
+    const rect = parent.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(300, Math.floor(rect.width || 620));
+    const h = Math.max(200, Math.floor(rect.height || 340));
+    if (solverTeacherCanvas.width !== Math.floor(w * dpr) || solverTeacherCanvas.height !== Math.floor(h * dpr)) {
+      solverTeacherCanvas.width = Math.floor(w * dpr);
+      solverTeacherCanvas.height = Math.floor(h * dpr);
+    }
+    const ctx = solverTeacherCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const steps = solver.lesson?.steps || [];
+    if (!steps.length) return;
+
+    const splitDiag = w >= 420;
+    const textColW = splitDiag ? Math.floor(w * 0.57) : w - 24;
+    let curY = 24;
+    let penX = 16;
+    let penY = 24;
+
+    ctx.font = "600 14px system-ui, -apple-system, sans-serif";
+    for (let i = 0; i <= Math.min(activeIdx, steps.length - 1); i++) {
+      const st = steps[i];
+      const isCur = i === activeIdx;
+      const p = isCur ? Math.max(0.05, Math.min(1, progress)) : 1;
+      const wrapped = wrapCanvasText(ctx, `${i + 1}. ${st.board_text}`, textColW - 22);
+      const blockH = wrapped.length * 19 + 12;
+      if (curY + blockH > h - 38 && i < activeIdx) continue;
+
+      ctx.save();
+      if (isCur) {
+        ctx.fillStyle = "rgba(124, 92, 255, 0.16)";
+        ctx.fillRect(10, curY - 14, textColW - 6, blockH);
+        ctx.beginPath();
+        ctx.rect(10, curY - 15, (textColW - 4) * p, blockH + 4);
+        ctx.clip();
+      }
+      ctx.fillStyle = isCur ? "#fef08a" : "#cbd5e1";
+      wrapped.forEach((line, li) => {
+        ctx.fillText(line, 16, curY + li * 19 + 2);
+      });
+      if (isCur) {
+        const lastLine = wrapped[wrapped.length - 1] || "";
+        const lw = Math.min(textColW - 28, ctx.measureText(lastLine).width);
+        penX = 16 + Math.max(12, lw * p);
+        penY = curY + (wrapped.length - 1) * 19;
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(16, curY + wrapped.length * 19 - 10);
+        ctx.lineTo(16 + (textColW - 24) * p, curY + wrapped.length * 19 - 10);
+        ctx.stroke();
+      }
+      ctx.restore();
+      curY += blockH + 6;
+    }
+
+    if (progress < 0.99) {
+      ctx.save();
+      ctx.fillStyle = "#38bdf8";
+      ctx.shadowColor = "#38bdf8";
+      ctx.shadowBlur = 12;
+      ctx.beginPath();
+      ctx.arc(penX, penY, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const curStep = steps[Math.min(activeIdx, steps.length - 1)];
+    if (splitDiag && curStep?.diagram) {
+      drawScratchDiagram(ctx, curStep.diagram, textColW + 12, 14, w - textColW - 22, h - (solver.lesson.final_answer ? 48 : 24), progress);
+    }
+
+    if (solver.lesson?.final_answer && activeIdx >= steps.length - 1 && progress > 0.55) {
+      ctx.save();
+      ctx.fillStyle = "rgba(34, 197, 94, 0.2)";
+      ctx.strokeStyle = "rgba(74, 222, 128, 0.75)";
+      ctx.fillRect(12, h - 36, w - 24, 26);
+      ctx.strokeRect(12, h - 36, w - 24, 26);
+      ctx.fillStyle = "#86efac";
+      ctx.font = "700 13.5px system-ui, sans-serif";
+      ctx.fillText(`Final Answer: ${solver.lesson.final_answer}`.slice(0, 62), 20, h - 18);
+      ctx.restore();
+    }
+  }
+
+  async function playSolverTeacherStep(idx, autoAdvance = true) {
+    const steps = solver.lesson?.steps || [];
+    if (!steps.length || idx < 0 || idx >= steps.length) return;
+    stopSolverTeacherVoiceOnly();
+    const myRun = solver.runId;
+    solver.activeStep = idx;
+    solver.playing = true;
+    solverTeacherPlayBtn.textContent = "⏸ Pause";
+    solverTeacherAvatarPill.classList.add("speaking");
+
+    const pct = Math.round(((idx + 1) / steps.length) * 100);
+    solverTeacherProgressBar.style.width = `${pct}%`;
+    solverTeacherStepsRow.querySelectorAll(".tutor-step-chip").forEach((c, ci) => {
+      c.classList.toggle("active", ci === idx);
+    });
+    const st = steps[idx];
+    solverTeacherCaption.textContent = st.say || st.board_text;
+
+    if (!solver.muted && idx + 1 < steps.length) {
+      fetchTtsUrl(steps[idx + 1].say).catch(() => {});
+    }
+
+    const speed = Number(solverTeacherSpeedSelect.value) || 1;
+    const animMs = Math.max(700, Math.round(1450 / speed));
+    const startTs = performance.now();
+    const tick = (nowTs) => {
+      if (solver.runId !== myRun) return;
+      const prog = Math.min(1, (nowTs - startTs) / animMs);
+      drawSolverTeacherBoard(idx, prog);
+      if (prog < 1) solver.animId = requestAnimationFrame(tick);
+    };
+    solver.animId = requestAnimationFrame(tick);
+
+    const onDone = () => {
+      if (solver.runId !== myRun) return;
+      if (autoAdvance && idx + 1 < steps.length) {
+        playSolverTeacherStep(idx + 1, true);
+      } else {
+        solver.playing = false;
+        solverTeacherPlayBtn.textContent = "↻ Replay";
+        solverTeacherAvatarPill.classList.remove("speaking");
+      }
+    };
+
+    const speakFallback = () => {
+      if (!window.speechSynthesis || solver.muted) {
+        setTimeout(onDone, Math.min(4200, Math.max(1800, ((st.say || "").length * 46) / speed)));
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utt = new SpeechSynthesisUtterance(st.say);
+        utt.lang = state.settings.aiLang === "english" ? "en-IN" : "hi-IN";
+        utt.rate = speed;
+        utt.onend = onDone;
+        utt.onerror = onDone;
+        window.speechSynthesis.speak(utt);
+      } catch {
+        setTimeout(onDone, 2500);
+      }
+    };
+
+    if (solver.muted) {
+      setTimeout(onDone, Math.min(3800, Math.max(1800, ((st.say || "").length * 42) / speed)));
+      return;
+    }
+
+    try {
+      const audioSrc = await fetchTtsUrl(st.say);
+      if (solver.runId !== myRun) return;
+      solverTeacherAudio.src = audioSrc;
+      solverTeacherAudio.playbackRate = speed;
+      solverTeacherAudio.onended = onDone;
+      solverTeacherAudio.onerror = speakFallback;
+      await solverTeacherAudio.play();
+    } catch {
+      if (solver.runId === myRun) speakFallback();
+    }
+  }
+
+  function startSolverTeacherLesson(lessonObj) {
+    clearSolverBoardMarks();
+    solver.lesson = lessonObj && Array.isArray(lessonObj.steps) && lessonObj.steps.length
+      ? lessonObj
+      : { title: solver.question || "AI Teacher Lesson", steps: [{ say: solver.solution.slice(0, 220), board_text: solver.question || "Solution", diagram: { kind: "flow", lines: [] } }], final_answer: "" };
+    solver.activeStep = 0;
+    solverTeacherTitle.textContent = solver.lesson.title || "AI Teacher Lesson";
+    solverTeacherStepsRow.innerHTML = solver.lesson.steps
+      .map((_, i) => `<button type="button" class="tutor-step-chip ${i === 0 ? "active" : ""}" data-stidx="${i}">Step ${i + 1}</button>`)
+      .join("");
+    playSolverTeacherStep(0, true);
+  }
+
+  solverTeacherStepsRow.addEventListener("click", (e) => {
+    const btn = e.target.closest(".tutor-step-chip");
+    if (!btn) return;
+    const idx = Number(btn.dataset.stidx);
+    if (!Number.isNaN(idx)) playSolverTeacherStep(idx, true);
+  });
+  solverTeacherPlayBtn.addEventListener("click", () => {
+    if (solver.playing) {
+      stopSolverTeacherVoiceOnly();
+      drawSolverTeacherBoard(solver.activeStep, 1);
+    } else {
+      const startAt = solver.activeStep >= (solver.lesson?.steps?.length || 1) - 1 && solverTeacherPlayBtn.textContent.includes("Replay")
+        ? 0
+        : solver.activeStep;
+      playSolverTeacherStep(startAt, true);
+    }
+  });
+  solverTeacherPrevBtn.addEventListener("click", () => {
+    if (solver.activeStep > 0) playSolverTeacherStep(solver.activeStep - 1, true);
+  });
+  solverTeacherNextBtn.addEventListener("click", () => {
+    if (solver.activeStep + 1 < (solver.lesson?.steps?.length || 0)) playSolverTeacherStep(solver.activeStep + 1, true);
+  });
+  solverTeacherSpeedSelect.addEventListener("change", () => {
+    const sp = Number(solverTeacherSpeedSelect.value) || 1;
+    try { solverTeacherAudio.playbackRate = sp; } catch {}
+  });
+  solverTeacherMuteBtn.addEventListener("click", () => {
+    solver.muted = !solver.muted;
+    solverTeacherMuteBtn.textContent = solver.muted ? "🔇" : "🔊";
+    if (solver.playing) playSolverTeacherStep(solver.activeStep, true);
+  });
+  solverTeacherFsBtn.addEventListener("click", async () => {
+    try {
+      if (document.fullscreenElement === solverTeacherFrame) await document.exitFullscreen();
+      else if (solverTeacherFrame.requestFullscreen) await solverTeacherFrame.requestFullscreen();
+    } catch {}
+    setTimeout(() => drawSolverTeacherBoard(solver.activeStep, 1), 160);
+  });
+  document.addEventListener("fullscreenchange", () => {
+    if (document.fullscreenElement === solverTeacherFrame || !document.fullscreenElement) {
+      setTimeout(() => drawSolverTeacherBoard(solver.activeStep, 1), 120);
+    }
+  });
+
+  (() => {
+    let drawing = false;
+    let lx = 0, ly = 0;
+    const pos = (e) => {
+      const r = solverTeacherMarkCanvas.getBoundingClientRect();
+      return [
+        ((e.clientX - r.left) / Math.max(1, r.width)) * solverTeacherMarkCanvas.width,
+        ((e.clientY - r.top) / Math.max(1, r.height)) * solverTeacherMarkCanvas.height
+      ];
+    };
+    solverTeacherMarkBtn.addEventListener("click", () => {
+      solver.markMode = !solver.markMode;
+      solverTeacherMarkBtn.classList.toggle("active", solver.markMode);
+      solverTeacherMarkCanvas.classList.toggle("hidden", !solver.markMode);
+      if (solver.markMode) {
+        stopSolverTeacherVoiceOnly();
+        drawSolverTeacherBoard(solver.activeStep, 1);
+        const r = solverTeacherCanvas.parentElement.getBoundingClientRect();
+        solverTeacherMarkCanvas.width = Math.max(300, Math.floor(r.width || 620));
+        solverTeacherMarkCanvas.height = Math.max(180, Math.floor(r.height || 320));
+        showToast("Board par ungli se mark karein, phir Mic hold ya doubt likhein");
+      }
+    });
+    solverTeacherMarkCanvas.addEventListener("pointerdown", (e) => {
+      drawing = true;
+      solver.hasMarks = true;
+      [lx, ly] = pos(e);
+      try { solverTeacherMarkCanvas.setPointerCapture(e.pointerId); } catch {}
+    });
+    solverTeacherMarkCanvas.addEventListener("pointermove", (e) => {
+      if (!drawing) return;
+      const ctx = solverTeacherMarkCanvas.getContext("2d");
+      if (!ctx) return;
+      const [x, y] = pos(e);
+      ctx.strokeStyle = "#f43f5e";
+      ctx.lineWidth = 4;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+      lx = x;
+      ly = y;
+    });
+    const end = () => { drawing = false; };
+    solverTeacherMarkCanvas.addEventListener("pointerup", end);
+    solverTeacherMarkCanvas.addEventListener("pointercancel", end);
+  })();
+
+  function captureSolverBoardSnapshot() {
+    try {
+      if (!solver.hasMarks) return solver.imageData;
+      const cv = document.createElement("canvas");
+      cv.width = solverTeacherCanvas.width || 640;
+      cv.height = solverTeacherCanvas.height || 360;
+      const ctx = cv.getContext("2d");
+      ctx.fillStyle = "#09111c";
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      ctx.drawImage(solverTeacherCanvas, 0, 0, cv.width, cv.height);
+      ctx.drawImage(solverTeacherMarkCanvas, 0, 0, cv.width, cv.height);
+      return cv.toDataURL("image/jpeg", 0.78);
+    } catch {
+      return solver.imageData;
+    }
+  }
+
+  async function askSolverTeacherDoubt(doubtText) {
+    const q = (doubtText || "").trim();
+    if (!q || solver.doubtBusy) return;
+    solver.doubtBusy = true;
+    solverTeacherDoubtBtn.disabled = true;
+    solverTeacherDoubtBtn.textContent = "Creating...";
+    stopSolverTeacherVoiceOnly();
+    solver.markMode = false;
+    solverTeacherMarkCanvas.classList.add("hidden");
+    solverTeacherMarkBtn.classList.remove("active");
+    solverTeacherCaption.textContent = "Teacher aapke doubt par naya voice + board explanation bana rahe hain...";
+    solverTeacherTitle.textContent = q.slice(0, 42);
+
+    const curSt = solver.lesson?.steps?.[solver.activeStep];
+    const contextDesc = `Photo Question: ${solver.question}\nFull Solution:\n${solver.solution}\nCurrent Board Step (${solver.activeStep + 1}): ${curSt?.board_text || ""}`;
+    try {
+      const res = await fetch("/api/video-tutor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          videoId: "__photo_solver__",
+          currentTime: 0,
+          question: q,
+          imageData: solver.hasMarks ? captureSolverBoardSnapshot() : "",
+          aiLang: state.settings.aiLang,
+          videoMeta: {
+            title: `Doubt on: ${solver.question || "Photo Question"}`,
+            channel: "AI Teacher",
+            description: contextDesc
+          }
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) throw new Error(data.error || "Failed");
+      startSolverTeacherLesson(data);
+
+      const summary = (data.steps || []).map((s, i) => `**Step ${i + 1}:** ${s.say}`).join("\n\n") + (data.final_answer ? `\n\n### Final Answer\n**${data.final_answer}**` : "");
+      solver.doubts.push({ role: "user", content: q });
+      solver.doubts.push({ role: "assistant", content: summary, model: data.model || "" });
+      solverDoubtMessages.innerHTML = solver.doubts
+        .map((m) => m.role === "user"
+          ? `<div class="ai-msg user">${escapeHtml(m.content)}</div>`
+          : `<div class="ai-msg assistant">${renderSafeMarkdown(m.content)}${m.model ? `<span class="ai-model-tag">Free AI • ${escapeHtml(m.model)}</span>` : ""}</div>`)
+        .join("");
+    } catch (err) {
+      solverTeacherCaption.textContent = err.message || "Dubara samjhane me error aaya.";
+    } finally {
+      solver.doubtBusy = false;
+      solverTeacherDoubtBtn.disabled = false;
+      solverTeacherDoubtBtn.textContent = "Explain Again";
+    }
+  }
+
+  solverQuickDoubts.addEventListener("click", (e) => {
+    const chip = e.target.closest(".ai-chip");
+    if (chip?.dataset?.doubt) askSolverTeacherDoubt(chip.dataset.doubt);
+  });
+  solverTeacherDoubtForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const q = solverTeacherDoubtInput.value.trim();
+    if (!q) return;
+    solverTeacherDoubtInput.value = "";
+    askSolverTeacherDoubt(q);
+  });
+
+  function finishSolverMicHold() {
+    if (!solver.holding) return;
+    solver.holding = false;
+    const heldMs = Date.now() - solver.holdStart;
+    solverTeacherHoldBtn.classList.remove("listening");
+    solverTeacherListenBanner.classList.add("hidden");
+    const rec = solver.recog;
+    solver.recog = null;
+    if (rec) {
+      try { rec.stop(); } catch {}
+    }
+    if (heldMs < 240 && !solver.spokenText.trim()) {
+      solverTeacherDoubtInput.focus();
+      showToast("Mic hold karke bolein, ya neeche doubt type karein");
+      return;
+    }
+    setTimeout(() => {
+      const fq = solver.spokenText.trim();
+      solver.spokenText = "";
+      if (fq) askSolverTeacherDoubt(fq);
+      else solverTeacherDoubtInput.focus();
+    }, 280);
+  }
+  solverTeacherHoldBtn.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    solver.holding = true;
+    solver.holdStart = Date.now();
+    solver.spokenText = "";
+    stopSolverTeacherVoiceOnly();
+    solverTeacherHoldBtn.classList.add("listening");
+    solverTeacherListenBanner.classList.remove("hidden");
+    solverTeacherListenText.textContent = "Sun raha hoon... apna doubt bolein";
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SR) {
+      try {
+        const rec = new SR();
+        rec.lang = state.settings.aiLang === "english" ? "en-IN" : "hi-IN";
+        rec.interimResults = true;
+        rec.continuous = true;
+        rec.onresult = (ev) => {
+          let txt = "";
+          for (let i = 0; i < ev.results.length; i++) txt += ev.results[i][0].transcript + " ";
+          solver.spokenText = txt.trim();
+          if (solver.spokenText) solverTeacherListenText.textContent = `"${solver.spokenText}"`;
+        };
+        rec.onerror = () => {};
+        rec.start();
+        solver.recog = rec;
+      } catch {}
+    }
+  });
+  solverTeacherHoldBtn.addEventListener("pointerup", finishSolverMicHold);
+  solverTeacherHoldBtn.addEventListener("pointercancel", finishSolverMicHold);
+  solverTeacherHoldBtn.addEventListener("contextmenu", (e) => e.preventDefault());
 
   function compressImageFile(file) {
     return new Promise((resolve, reject) => {
@@ -3169,15 +3673,37 @@
       return;
     }
     solver.busy = true;
+    stopSolverTeacher();
     solverSubmitBtn.disabled = true;
-    solverSubmitBtn.textContent = "Solving...";
+    solverSubmitBtn.textContent = "Solving Fast...";
     solverResultsArea.classList.remove("hidden");
+    setSolverModeTab("all");
     solverDetectedQ.classList.add("hidden");
-    solverAnswerBody.innerHTML = `<p class="muted-meta">Photo padh kar step-by-step answer aur YouTube videos khoje ja rahe hain...</p>`;
+    solverAnswerBody.innerHTML = `<p class="muted-meta">Photo padh kar Text Answer aur AI Teacher Video taiyar ho rahe hain...</p>`;
+    solverTeacherTitle.textContent = "AI Teacher Taiyar Ho Raha Hai...";
+    solverTeacherCaption.textContent = "Step-by-step whiteboard lesson aur voice load ho rahi hai...";
+    solverTeacherStepsRow.innerHTML = "";
+    solverTeacherProgressBar.style.width = "0%";
     solverModelTag.textContent = "";
     solver.doubts = [];
     solverDoubtMessages.innerHTML = "";
-    solverVideoGrid.innerHTML = `<p class="muted-meta">Searching YouTube videos...</p>`;
+    solverYtCountBadge.textContent = "";
+    solverVideoGrid.innerHTML = `<p class="muted-meta">Exact question ke YouTube videos khoje ja rahe hain...</p>`;
+
+    const fetchVideosAsync = async (qTxt, exactQ, topicQ) => {
+      try {
+        const vr = await fetch(`/api/solver-videos?question=${encodeURIComponent(qTxt)}&exact=${encodeURIComponent(exactQ)}&topic=${encodeURIComponent(topicQ)}`);
+        const vd = await vr.json();
+        solver.videos = vd.videos || [];
+        solverYtCountBadge.textContent = solver.videos.length ? `(${solver.videos.length})` : "";
+        solverVideoGrid.innerHTML = buildVideoCardsHTML(solver.videos, {
+          emptyMsg: "Is topic par koi YouTube video nahi mila. Topic edit karke dubara Search dabayein."
+        });
+        prefetchVideos(solver.videos.slice(0, 2).map((v) => v.id));
+      } catch {
+        solverVideoGrid.innerHTML = `<p class="muted-meta">Videos load nahi ho paye, dubara Search dabayein.</p>`;
+      }
+    };
 
     try {
       const res = await fetch("/api/solve-image", {
@@ -3186,7 +3712,8 @@
         body: JSON.stringify({
           imageData: solver.imageData,
           note: solverNoteInput.value.trim(),
-          aiLang: state.settings.aiLang
+          aiLang: state.settings.aiLang,
+          fast: true
         })
       });
       const data = await res.json();
@@ -3194,25 +3721,25 @@
 
       solver.question = data.question || "";
       solver.solution = data.solution || "";
-      solver.videos = data.videos || [];
 
       if (solver.question) {
         solverDetectedQ.classList.remove("hidden");
         solverDetectedQ.innerHTML = `<strong>Saval:</strong> ${escapeHtml(solver.question)}`;
       }
       solverAnswerBody.innerHTML = renderSafeMarkdown(solver.solution);
-      solverModelTag.textContent = data.model ? `Solved with Free AI • ${data.model}` : "";
+      solverModelTag.textContent = data.model ? `Solved Fast with Free AI • ${data.model}` : "";
       solverYtQueryInput.value = data.youtube_query || solver.question;
-      solverVideoGrid.innerHTML = buildVideoCardsHTML(solver.videos, {
-        emptyMsg: "Is topic par koi YouTube video nahi mila. Upar topic edit karke dubara Search dabayein."
-      });
+
+      fetchVideosAsync(solver.question, data.youtube_query || solver.question, data.topic_query || "");
+      startSolverTeacherLesson(data.teacher_lesson);
     } catch (err) {
       solverAnswerBody.innerHTML = `<p class="danger-text">${escapeHtml(err.message || "Error solving image")}</p>`;
+      solverTeacherCaption.textContent = err.message || "Solve fail hua";
       solverVideoGrid.innerHTML = "";
     } finally {
       solver.busy = false;
       solverSubmitBtn.disabled = false;
-      solverSubmitBtn.textContent = "Solve & Find Videos";
+      solverSubmitBtn.textContent = "Solve in 3 Forms";
     }
   });
 
