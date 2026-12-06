@@ -13,7 +13,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
   <link rel="apple-touch-icon" href="/icons/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=15" />
+  <link rel="stylesheet" href="/styles.css?v=16" />
 </head>
 <body>
   <div class="app-shell">
@@ -327,10 +327,82 @@
         </div>
 
         <div id="solverResultsArea" class="solver-results-area hidden">
-          <!-- Step-by-Step Solution -->
-          <div class="settings-card solver-answer-card">
+          <div id="solverModeTabs" class="solver-mode-tabs">
+            <button type="button" class="chip active" data-smode="all">All 3 Forms</button>
+            <button type="button" class="chip" data-smode="video">🎬 AI Teacher Video</button>
+            <button type="button" class="chip" data-smode="text">📝 Text (ChatGPT)</button>
+            <button type="button" class="chip" data-smode="yt">▶️ YouTube <span id="solverYtCountBadge"></span></button>
+          </div>
+
+          <!-- Form 3: Interactive AI Teacher Video Lesson (Scratchpad + Human Voice + Doubt Ask) -->
+          <div id="solverTeacherCard" class="settings-card solver-teacher-card">
             <div class="section-header" style="margin-top:0;">
-              <h2>Step-by-Step Easy Answer</h2>
+              <div>
+                <h2>AI Teacher Video Lesson <span class="tutor-badge">LIVE BOARD + VOICE</span></h2>
+                <p class="muted-meta" style="font-size:0.78rem;">Teacher bolkar aur board par likhkar step-by-step samjhayenge — na samajh aaye toh mic hold karke ya likh kar dubara poochein.</p>
+              </div>
+            </div>
+
+            <div id="solverTeacherFrame" class="solver-teacher-frame">
+              <div class="solver-teacher-topbar">
+                <div class="solver-avatar-pill" id="solverTeacherAvatarPill">
+                  <span class="solver-avatar-icon">👨‍🏫</span>
+                  <span class="solver-eq-bars"><i></i><i></i><i></i></span>
+                  <strong id="solverTeacherTitle">AI Teacher Ready</strong>
+                </div>
+                <select id="solverTeacherSpeedSelect" class="ctrl-select" title="Teacher Speaking Speed">
+                  <option value="0.85">0.85x Slow</option>
+                  <option value="1" selected>1x Normal</option>
+                  <option value="1.2">1.2x Fast</option>
+                  <option value="1.45">1.45x Faster</option>
+                </select>
+              </div>
+
+              <div class="solver-teacher-stage">
+                <canvas id="solverTeacherCanvas"></canvas>
+                <canvas id="solverTeacherMarkCanvas" class="tutor-mark-canvas hidden" style="height:100%;inset:0;"></canvas>
+                <div id="solverTeacherListenBanner" class="tutor-listening-banner hidden">
+                  <span class="tutor-pulse-dot"></span>
+                  <span id="solverTeacherListenText">Bolna shuru karein... (ungli hold rakhein)</span>
+                </div>
+              </div>
+
+              <div id="solverTeacherCaption" class="solver-teacher-caption">Lesson taiyar ho raha hai...</div>
+
+              <div class="solver-teacher-controls">
+                <button type="button" id="solverTeacherPlayBtn" class="ctrl-btn active">▶ Play</button>
+                <button type="button" id="solverTeacherPrevBtn" class="ctrl-btn" title="Previous Step">⏮</button>
+                <button type="button" id="solverTeacherNextBtn" class="ctrl-btn" title="Next Step">⏭</button>
+                <div class="solver-progress-wrap">
+                  <div class="solver-progress-track"><div id="solverTeacherProgressBar" class="solver-progress-fill"></div></div>
+                </div>
+                <button type="button" id="solverTeacherMarkBtn" class="ctrl-btn" title="Board par mark karein">✏️</button>
+                <button type="button" id="solverTeacherHoldBtn" class="tutor-hold-btn" title="Press &amp; hold karke doubt poochein">🎙️ Hold Doubt</button>
+                <button type="button" id="solverTeacherMuteBtn" class="ctrl-btn" title="Mute / Unmute">🔊</button>
+                <button type="button" id="solverTeacherFsBtn" class="ctrl-btn active-outline" title="Fullscreen AI Teacher">⛶ Full</button>
+              </div>
+
+              <div id="solverTeacherStepsRow" class="solver-teacher-steps-row"></div>
+              <audio id="solverTeacherAudio" preload="auto"></audio>
+            </div>
+
+            <div id="solverQuickDoubts" class="ai-quick-prompts" style="margin-top:10px;">
+              <button type="button" class="ai-chip" data-doubt="Is saval ko aur bilkul aasan tarike se step by step samjhao">Aur aasan samjhao</button>
+              <button type="button" class="ai-chip" data-doubt="Abhi jo step chal raha hai use dubara detail me samjhao">Ye step dubara batao</button>
+              <button type="button" class="ai-chip" data-doubt="Iska shortcut trick aur key formula samjhao">Short trick batao</button>
+              <button type="button" class="ai-chip" data-doubt="Ek real life example ke saath samjhao">Example ke saath</button>
+            </div>
+
+            <form id="solverTeacherDoubtForm" class="ai-input-row" style="margin-top:8px;">
+              <input id="solverTeacherDoubtInput" type="text" placeholder="Samajh nahi aaya? Yahan likhein ya upar Mic hold karein (teacher naya video banayega)..." autocomplete="off" />
+              <button type="submit" id="solverTeacherDoubtBtn" class="ai-send-btn">Explain Again</button>
+            </form>
+          </div>
+
+          <!-- Form 1: Step-by-Step Text Solution (ChatGPT Format) -->
+          <div id="solverAnswerCard" class="settings-card solver-answer-card">
+            <div class="section-header" style="margin-top:0;">
+              <h2>1. Step-by-Step Text Answer (ChatGPT Format)</h2>
               <button type="button" id="solverCopyBtn" class="pill-btn">Copy Answer</button>
             </div>
             <div id="solverDetectedQ" class="solver-detected-q hidden"></div>
@@ -340,15 +412,15 @@
             <!-- Follow-up doubts on this photo question -->
             <div id="solverDoubtMessages" class="ai-messages" style="margin-top:12px;"></div>
             <form id="solverDoubtForm" class="ai-input-row">
-              <input id="solverDoubtInput" type="text" placeholder="Is answer me koi doubt hai? Yahan poochein..." autocomplete="off" />
+              <input id="solverDoubtInput" type="text" placeholder="Text doubt chat: yahan koi bhi sawal poochein..." autocomplete="off" />
               <button type="submit" id="solverDoubtSendBtn" class="ai-send-btn">Ask</button>
             </form>
           </div>
 
-          <!-- Matching YouTube Videos -->
-          <div class="settings-card">
+          <!-- Form 2: Matching YouTube Videos -->
+          <div id="solverYtCard" class="settings-card">
             <div class="section-header" style="margin-top:0;">
-              <h2>YouTube Explanation Videos</h2>
+              <h2>3. Same Question YouTube Videos</h2>
             </div>
             <form id="solverYtForm" class="modal-new-form" style="margin-bottom:14px;">
               <input id="solverYtQueryInput" type="text" placeholder="YouTube search topic..." />
@@ -722,7 +794,7 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=15"></script>
+  <script src="/app.js?v=16"></script>
   <script>
     if (!window.__STREAMAI_LOADED__) {
       (async function () {
