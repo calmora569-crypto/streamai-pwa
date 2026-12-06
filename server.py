@@ -1485,10 +1485,12 @@ def _parse_solver_sections(raw_text, fallback_note=""):
     question = ""
     exact_query = ""
     yt_query = ""
+    board_raw = ""
 
     m_q = re.search(r"(?mi)^\s*QUESTION:\s*(.+)$", text)
     m_e = re.search(r"(?mi)^\s*EXACT_QUERY:\s*(.+)$", text)
     m_y = re.search(r"(?mi)^\s*YOUTUBE_QUERY:\s*(.+)$", text)
+    m_b = re.search(r"(?is)^\s*BOARD_STEPS:\s*\n?(.*?)(?=\n\s*SOLUTION:|\Z)", text, re.M)
     m_s = re.search(r"(?is)^\s*SOLUTION:\s*\n?(.+)\Z", text, re.M)
 
     if m_q:
@@ -1497,6 +1499,8 @@ def _parse_solver_sections(raw_text, fallback_note=""):
         exact_query = re.sub(r"\s+", " ", m_e.group(1)).strip().strip('"\'')
     if m_y:
         yt_query = re.sub(r"\s+", " ", m_y.group(1)).strip().strip('"\'')
+    if m_b:
+        board_raw = m_b.group(1).strip()
 
     if m_s:
         solution = m_s.group(1).strip()
@@ -1504,8 +1508,19 @@ def _parse_solver_sections(raw_text, fallback_note=""):
         # Strip leading metadata tag lines cleanly when model jumps straight into ### headings
         cleaned_lines = []
         skipping_header = True
+        in_board = False
         for ln in text.splitlines():
             if skipping_header and re.match(r"^\s*(?:QUESTION|EXACT_QUERY|YOUTUBE_QUERY|SOLUTION)\s*:", ln, re.I):
+                in_board = False
+                continue
+            if skipping_header and re.match(r"^\s*BOARD_STEPS\s*:", ln, re.I):
+                in_board = True
+                continue
+            if in_board:
+                if re.match(r"^\s*#{1,4}\s+", ln):
+                    in_board = False
+                    skipping_header = False
+                    cleaned_lines.append(ln)
                 continue
             if skipping_header and not ln.strip():
                 continue
@@ -1517,7 +1532,74 @@ def _parse_solver_sections(raw_text, fallback_note=""):
         exact_query = _clean_search_phrase(question or fallback_note or yt_query, max_words=12)
     if not yt_query:
         yt_query = _clean_search_phrase(exact_query or question or fallback_note or "math science solution", max_words=7)
-    return question, exact_query, yt_query, solution
+    return question, exact_query, yt_query, board_raw, solution
+
+
+def _infer_diag_kind(text):
+    t = (text or "").lower()
+    if any(w in t for w in ("triangle", "hypotenuse", "angle", "sin ", "cos ", "tan ", "pythagoras", "perpendicular")):
+        return "triangle"
+    if any(w in t for w in ("circle", "radius", "diameter", "circumference", "πr", "pi*r")):
+        return "circle"
+    if any(w in t for w in ("graph", "slope", "axis", "axes", "parabola", "coordinate")):
+        return "axes"
+    if re.search(r"[=+\-*/÷×√²³^]", t):
+        return "equation"
+    return "flow"
+
+
+def _build_teacher_lesson(question, solution, board_raw="", fallback_note=""):
+    steps = []
+    if board_raw:
+        for ln in board_raw.splitlines():
+            s = ln.strip()
+            if not s or "||" not in s:
+                continue
+            parts = [p.strip() for p in s.split("||")]
+            say = re.sub(r"^\d+[.)]\s*", "", parts[0]).strip()
+            board_txt = parts[1][:75] if len(parts) > 1 and parts[1] else say[:75]
+            kind = (parts[2].lower() if len(parts) > 2 and parts[2] else _infer_diag_kind(board_txt))
+            if kind not in ("equation", "formula", "triangle", "circle", "axes", "flow", "highlight"):
+                kind = _infer_diag_kind(board_txt)
+            eq_lines = [x.strip()[:65] for x in re.split(r";|=>", board_txt) if x.strip()][:3]
+            steps.append({
+                "say": say[:260],
+                "board_text": board_txt,
+                "diagram": {"kind": kind, "lines": eq_lines or [board_txt[:65]], "labels": []},
+            })
+            if len(steps) >= 5:
+                break
+
+    final_ans = ""
+    m_final = re.search(r"###\s*Final\s*Answer\s*\n+([^\n#]+)", solution or "", re.I)
+    if m_final:
+        final_ans = re.sub(r"[*`_]+", "", m_final.group(1)).strip()[:120]
+
+    # Instant zero-latency fallback builder if LLM skipped BOARD_STEPS
+    if not steps:
+        lines = [ln.strip() for ln in (solution or "").splitlines() if ln.strip()]
+        cand = []
+        for ln in lines:
+            if ln.startswith("###"):
+                continue
+            clean_ln = re.sub(r"[*`_]+", "", ln)
+            clean_ln = re.sub(r"^\d+[.)]\s*", "", clean_ln).strip()
+            if clean_ln:
+                cand.append(clean_ln)
+        if not cand and (question or fallback_note):
+            cand = [question or fallback_note]
+        for idx, c in enumerate(cand[:4]):
+            steps.append({
+                "say": c[:240],
+                "board_text": c[:75],
+                "diagram": {"kind": _infer_diag_kind(c), "lines": [c[:64]], "labels": []},
+            })
+
+    return {
+        "title": _clean_search_phrase(question or fallback_note or "AI Teacher Lesson", max_words=7) or "AI Teacher Lesson",
+        "steps": steps,
+        "final_answer": final_ans,
+    }
 
 
 def _ddg_youtube_videos(query, limit=8):
@@ -1659,7 +1741,7 @@ def _ocr_space_extract(image_data_url):
     return "\n".join(parts).strip()
 
 
-def solve_question_image(image_data, note="", ai_lang="auto"):
+def solve_question_image(image_data, note="", ai_lang="auto", skip_videos=False):
     if not re.match(r"^data:image/(?:jpeg|jpg|png|webp);base64,.+$", image_data or "", re.S):
         raise ValueError("Please upload a valid JPG, PNG, or WebP image")
 
@@ -1674,6 +1756,10 @@ def solve_question_image(image_data, note="", ai_lang="auto"):
         "QUESTION: <write the exact question/equation from the image cleanly in 1-2 lines>\n"
         "EXACT_QUERY: <exact short searchable query matching this specific question or numbers/equation, e.g. solve 2x + 5 = 15, max 10 words>\n"
         "YOUTUBE_QUERY: <4-7 word topic search query for learning this concept on YouTube>\n"
+        "BOARD_STEPS:\n"
+        "1. <warm human teacher sentence speaking step 1> || <crisp chalk formula/line max 60 chars> || <equation|formula|triangle|circle|axes|flow>\n"
+        "2. <spoken step 2> || <crisp chalk step 2> || <equation|formula|triangle|circle|axes|flow>\n"
+        "3. <spoken final check/answer> || <Final: answer> || highlight\n"
         "SOLUTION:\n"
         "### Given / Question\n"
         "<briefly state what is given and what to find>\n\n"
@@ -1768,12 +1854,36 @@ def solve_question_image(image_data, note="", ai_lang="auto"):
                 raw_answer = f"QUESTION: {combined_q}\nEXACT_QUERY: {combined_q[:70]}\nYOUTUBE_QUERY: {combined_q[:50]}\nSOLUTION:\n### Given / Question\n{combined_q}\n\n(AI solver abhi busy hai, thodi der baad dubara try karein.)"
                 used_model = "ocr-only"
 
-    question, exact_query, yt_query, solution = _parse_solver_sections(raw_answer, note)
+    question, exact_query, yt_query, board_raw, solution = _parse_solver_sections(raw_answer, note)
+    teacher_lesson = _build_teacher_lesson(question, solution, board_raw, note)
 
-    # Search exact question on YouTube + web (DuckDuckGo site:youtube.com) + topic query in parallel
+    # Pre-warm first 2 teacher voice clips quietly in background so AI Video speaks immediately
+    if edge_tts and teacher_lesson.get("steps"):
+        for pre_st in teacher_lesson["steps"][:2]:
+            txt = (pre_st.get("say") or "").strip()
+            if txt:
+                _PREFETCH_POOL.submit(synthesize_human_voice, txt, ai_lang)
+
+    videos = []
+    if not skip_videos:
+        videos = find_solver_videos(question, exact_query, yt_query, limit=12)
+
+    return {
+        "ok": True,
+        "question": question,
+        "solution": solution,
+        "teacher_lesson": teacher_lesson,
+        "youtube_query": exact_query or yt_query,
+        "topic_query": yt_query,
+        "videos": videos,
+        "model": used_model,
+    }
+
+
+def find_solver_videos(question, exact_query, yt_query="", limit=12):
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_exact = pool.submit(youtube_search, exact_query, 10) if exact_query else None
-        f_web = pool.submit(_ddg_youtube_videos, exact_query or question, 8) if (exact_query or question) else None
+        f_web = pool.submit(_ddg_youtube_videos, exact_query or question, 6) if (exact_query or question) else None
         f_topic = (
             pool.submit(youtube_search, yt_query, 10)
             if (yt_query and yt_query.lower() != (exact_query or "").lower())
@@ -1783,17 +1893,7 @@ def solve_question_image(image_data, note="", ai_lang="auto"):
         web_yt = f_web.result() if f_web else []
         topic_yt = f_topic.result() if f_topic else []
 
-    videos = _rank_solver_videos(question, exact_query, exact_yt, web_yt, topic_yt, limit=12)
-
-    return {
-        "ok": True,
-        "question": question,
-        "solution": solution,
-        "youtube_query": exact_query or yt_query,
-        "topic_query": yt_query,
-        "videos": videos,
-        "model": used_model,
-    }
+    return _rank_solver_videos(question, exact_query, exact_yt, web_yt, topic_yt, limit=limit)
 
 
 _TTS_CACHE = {}
@@ -2244,6 +2344,15 @@ class StreamAIHandler(BaseHTTPRequestHandler):
             results = youtube_search(q)
             return self._send_json(200, {"category": cat, "results": results})
 
+        if path == "/api/solver-videos":
+            q_txt = (qs.get("question", [""])[0] or "").strip()
+            ex_q = (qs.get("exact", [""])[0] or q_txt).strip()
+            tp_q = (qs.get("topic", [""])[0] or "").strip()
+            if not (ex_q or q_txt or tp_q):
+                return self._send_json(400, {"error": "Missing query"})
+            videos = find_solver_videos(q_txt, ex_q, tp_q, limit=12)
+            return self._send_json(200, {"ok": True, "videos": videos})
+
         if path == "/api/prefetch":
             raw_ids = (qs.get("ids", [""])[0] or qs.get("id", [""])[0] or "").strip()
             vids = [v.strip() for v in raw_ids.split(",") if v.strip()]
@@ -2594,7 +2703,8 @@ class StreamAIHandler(BaseHTTPRequestHandler):
                 img_data = body.get("imageData") or ""
                 note = (body.get("note") or "").strip()
                 ai_lang = (body.get("aiLang") or "auto").strip().lower()
-                res = solve_question_image(img_data, note, ai_lang)
+                skip_videos = bool(body.get("fast"))
+                res = solve_question_image(img_data, note, ai_lang, skip_videos=skip_videos)
                 return self._send_json(200, res)
             except ValueError as e:
                 return self._send_json(400, {"error": str(e)})
